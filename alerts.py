@@ -278,6 +278,74 @@ def push_alert_history(payload):
         return False
 
 
+def push_autopilot_status():
+    """Kirim status autopilot paper ke POST /api/autopilot/status
+    (kartu divisi Autopilot Crypto di /kantor-ai). Best-effort: return
+    True bila 200, False bila gagal — TIDAK PERNAH raise, gagal kirim
+    tidak boleh merusak scan/alert. Dibaca dari autopilot_state.json +
+    trade paper terakhir di paper_trades.json."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            return False
+        try:
+            with open(os.path.join(BASE, "autopilot_state.json")) as f:
+                state = json.load(f)
+        except Exception:
+            state = {}
+        last_trade = None
+        try:
+            with open(os.path.join(BASE, "paper_trades.json")) as f:
+                trades = json.load(f)
+            if isinstance(trades, list) and trades:
+                t = trades[-1]
+                last_trade = {
+                    "symbol": t.get("symbol"),
+                    "verdict": t.get("verdict"),
+                    "result": t.get("result"),
+                    "pnl_usd": t.get("pnl_usd"),
+                    "closed_utc": t.get("closed_utc"),
+                }
+        except Exception:
+            last_trade = None
+        op = state.get("open_position") or None
+        payload = {
+            "enabled": bool(state.get("enabled", False)),
+            "trades_today": state.get("trades_today", 0),
+            "daily_pnl_usd": state.get("daily_pnl_usd", 0.0),
+            "day": state.get("day", ""),
+            "open_position": (
+                {
+                    "symbol": op.get("symbol"),
+                    "verdict": op.get("verdict"),
+                    "entry": op.get("entry"),
+                    "tp": op.get("tp"),
+                    "sl": op.get("sl"),
+                }
+                if isinstance(op, dict)
+                else None
+            ),
+            "last_scan_utc": state.get("last_scan_utc"),
+            "last_trade": last_trade,
+        }
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/autopilot/status",
+            data=json.dumps(_json_safe(payload)).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            ok = r.status == 200
+            print(f"[alerts] autopilot status {'terkirim' if ok else 'gagal'}", flush=True)
+            return ok
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] push autopilot gagal: {e}", flush=True)
+        return False
+
+
 def _fmt(v, dec):
     return f"{v:,.{dec}f}"
 
@@ -349,6 +417,9 @@ def scan_and_alert(send_text, members):
     targets = sorted(active_subscriber_ids(members))
     if not targets:
         print("[alerts] tidak ada subscriber aktif, scan dilewati", flush=True)
+        # Status autopilot tetap di-push: kartu /kantor-ai butuh datanya
+        # walau sedang tidak ada subscriber alert.
+        push_autopilot_status()
         return
 
     def _send_all(text):
@@ -434,6 +505,17 @@ def scan_and_alert(send_text, members):
         })
 
     save_alert_state(state)
+    # --- Fundamental (Actual vs Forecast, FRED + ForexFactory) ---
+    # Best-effort, tidak pernah crash loop: modul menangkap semua error
+    # di dalamnya, tapi tetap dibungkus di sini. Tanpa FRED_API_KEY modul
+    # skip diam-diam (log sekali per proses).
+    try:
+        import fundamental_alert
+        fundamental_alert.check_and_alert(_send_all, push_alert_history)
+    except Exception:
+        traceback.print_exc()
+    # Status autopilot paper untuk kartu /kantor-ai (best-effort).
+    push_autopilot_status()
 
 
 def alert_loop(send_text, get_members, interval_minutes=15):
