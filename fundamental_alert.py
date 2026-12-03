@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -51,6 +52,15 @@ BASE = os.path.expanduser("~/workspace/trading-bot")
 STATE_FILE = os.path.join(BASE, "fundamental_state.json")
 FRED_KEY_FILE = os.path.expanduser("~/.config/ect/fred_api_key")
 FF_XML_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
+FF_FETCH_TIMEOUT = 15          # detik per percobaan ambil kalender
+FF_FETCH_RETRIES = 3           # percobaan maksimum sebelum pakai cache
+FF_FETCH_BACKOFF_BASE = 2.0    # jeda antar percobaan: 2 dtk, lalu 4 dtk
+# Cache kalender terakhir yang berhasil diambil — dipakai bila fetch
+# gagal total. Umur maksimum 24 jam; file ini runtime state, BUKAN
+# data yang di-backup (masuk .gitignore).
+FF_CACHE_FILE = os.path.join(BASE, "ff_calendar_cache.xml")
+FF_CACHE_META_FILE = os.path.join(BASE, "ff_calendar_cache.json")
+FF_CACHE_MAX_AGE_HOURS = 24
 FRED_OBS_URL = "https://api.stlouisfed.org/fred/series/observations"
 WIB = timezone(timedelta(hours=7))
 # FRED baru mempublikasikan angka beberapa jam setelah rilis (khususnya
@@ -193,12 +203,73 @@ def parse_ff_datetime(date_str: str, time_str: str):
         return None
 
 
+def _save_cached_calendar(data: bytes):
+    """Simpan XML mentah + waktu ambil untuk fallback. Best-effort:
+    gagal menyimpan TIDAK PERNAH mengganggu scan."""
+    try:
+        tmp = f"{FF_CACHE_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, FF_CACHE_FILE)
+        _save_json_atomic(
+            FF_CACHE_META_FILE,
+            {"fetched_at": datetime.now(timezone.utc).isoformat()})
+    except Exception:
+        traceback.print_exc()
+
+
+def _load_cached_calendar():
+    """(data_xml, umur_jam) dari cache, atau None bila tidak ada / basi
+    (>24 jam) / rusak. Cache basi sengaja TIDAK dipakai: file mingguan
+    ini berganti tiap minggu, dan event di luar jendela 12 jam toh
+    di-skip oleh check_and_alert."""
+    try:
+        meta = _load_json(FF_CACHE_META_FILE, {})
+        fetched_at = meta.get("fetched_at")
+        if not fetched_at:
+            return None
+        age_h = (datetime.now(timezone.utc)
+                 - datetime.fromisoformat(fetched_at)).total_seconds() / 3600.0
+        if age_h < 0 or age_h > FF_CACHE_MAX_AGE_HOURS:
+            return None
+        with open(FF_CACHE_FILE, "rb") as f:
+            data = f.read()
+        if not data:
+            return None
+        ET.fromstring(data)  # validasi: XML harus bisa diparse
+        return data, age_h
+    except Exception:
+        return None
+
+
 def fetch_ff_calendar(url: str = FF_XML_URL) -> list:
     """Ambil XML mingguan ForexFactory, kembalikan daftar event dict.
-    Raise bila network/XML gagal — pemanggil yang menangkap."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        data = r.read()
+    Tahan banting: sampai 3 percobaan dengan backoff (timeout 15 dtk
+    tiap percobaan); bila semua gagal, pakai cache lokal terakhir yang
+    masih segar (<24 jam) dan log pemakaiannya. Raise bila network/XML
+    gagal DAN tidak ada cache segar — pemanggil yang menangkap."""
+    data = None
+    last_exc = None
+    for attempt in range(1, FF_FETCH_RETRIES + 1):
+        try:
+            req = urllib.request.Request(url,
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=FF_FETCH_TIMEOUT) as r:
+                data = r.read()
+            break
+        except Exception as e:  # noqa: BLE001
+            last_exc = e
+            if attempt < FF_FETCH_RETRIES:
+                time.sleep(FF_FETCH_BACKOFF_BASE * attempt)
+    if data is None:
+        cached = _load_cached_calendar()
+        if cached is None:
+            raise last_exc
+        data, age_h = cached
+        print(f"[fundamental] kalender FF gagal ({last_exc}); "
+              f"pakai cache umur {age_h:.1f} jam", flush=True)
+    else:
+        _save_cached_calendar(data)
     root = ET.fromstring(data)
     events = []
     for ev in root.iter("event"):
@@ -485,9 +556,12 @@ def save_fund_state(st):
 # ---------------------------------------------------------------------------
 
 def check_and_alert(send_all, push_history, now=None):
-    """Cek event USD High yang rilisnya sudah lewat dalam jendela
-    RELEASE_WINDOW_HOURS terakhir dan belum di-alert; ambil actual FRED,
-    hitung kejutan, kirim alert bila melewati ambang. Best-effort:
+    """Cek event USD yang ada di EVENT_MAP dan rilisnya sudah lewat
+    dalam jendela RELEASE_WINDOW_HOURS terakhir dan belum di-alert;
+    ambil actual FRED, hitung kejutan, kirim alert bila melewati
+    ambang. EVENT_MAP adalah allowlist-nya: level impact ForexFactory
+    (High/Low/dll.) HANYA metadata, bukan gerbang — ADP dan Claims
+    ditandai "Low" oleh FF tapi tetap diproses. Best-effort:
     TIDAK PERNAH raise. Return ringkasan untuk log."""
     global _no_key_logged
     try:
@@ -507,8 +581,10 @@ def check_and_alert(send_all, push_history, now=None):
         state = load_fund_state()
         sent = []
         for ev in events:
-            if ev["country"] != "USD" or ev["impact"] != "High":
+            if ev["country"] != "USD":
                 continue
+            # EVENT_MAP = allowlist. Impact FF BUKAN gerbang: ADP &
+            # Claims ditandai "Low" tapi tetap harus bisa di-alert.
             if ev["title"] not in EVENT_MAP:
                 continue
             rel = ev.get("release_wib")
