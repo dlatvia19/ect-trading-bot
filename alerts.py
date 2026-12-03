@@ -514,6 +514,16 @@ def scan_and_alert(send_text, members):
         fundamental_alert.check_and_alert(_send_all, push_alert_history)
     except Exception:
         traceback.print_exc()
+    # --- Shock (gerakan harga besar crypto + emas, konteks berita) ---
+    # Best-effort, tidak pernah crash loop: modul menangkap semua error
+    # di dalamnya, tapi tetap dibungkus di sini. Shock BUKAN sinyal
+    # entry dan TIDAK PERNAH memicu trade — hanya memberitahu member
+    # ada guncangan + konteks beritanya + bacaan TA saat itu.
+    try:
+        import shock_alert
+        shock_alert.check_and_alert(_send_all, push_alert_history)
+    except Exception:
+        traceback.print_exc()
     # Status autopilot paper untuk kartu /kantor-ai (best-effort).
     push_autopilot_status()
 
