@@ -1,0 +1,448 @@
+"""Alert BUY/SELL terjadwal + push snapshot sniper ke website (E.C.T).
+
+Dipakai poll_bot.py (thread background tiap 15 menit) setelah restruktur
+Telegram 2026-12-02: bot tidak lagi menjawab /analisa dkk — analisa hanya
+di website, Telegram hanya push alert ke member aktif yang berlangganan.
+
+- Scan forex TA engine v2 (4 pair) + sniper HalfTrend M30 (XAU/USD, EUR/USD).
+- Alert HANYA bila setup BARU (verdict/direction atau entry berubah dari
+  alert terakhir) atau alert terakhir sudah >6 jam — tidak ada spam tiap scan.
+- Penerima: member aktif Pro/VIP dari members.json (sync 5 menit) yang
+  tidak opt-out, + owner. Non-member tidak dapat apa-apa.
+- Snapshot sniper XAU/USD di-push ke POST /api/sniper/latest (Bearer
+  SYNC_TOKEN, dibaca dari .env.production.local seperti sync_members_vercel.sh)
+  di tiap scan — best-effort, gagal kirim tidak pernah melempar exception.
+
+Langganan alert: semua member aktif otomatis berlangganan; /berhenti di bot
+menambahkan chat_id ke alerts_optout.json, /start menghapusnya lagi.
+"""
+
+import json
+import os
+import time
+import traceback
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+
+BASE = os.path.expanduser("~/workspace/trading-bot")
+STATE_FILE = os.path.join(BASE, "alerts_state.json")
+OPTOUT_FILE = os.path.join(BASE, "alerts_optout.json")
+SEEN_MEMBERS_FILE = os.path.join(BASE, "seen_members.json")
+ENV_FILE = os.path.expanduser("~/workspace/ect-vercel/.env.production.local")
+SITE_URL = "https://ect-terminal.vercel.app"
+SNIPER_SNAPSHOT_SYMBOLS = ["XAU/USD"]  # yang di-push ke website (satu record)
+SNIPER_ALERT_SYMBOLS = ["XAU/USD", "EUR/USD"]
+OWNER_CHAT_ID = 5549247124
+REALERT_AFTER_HOURS = 6
+
+
+def _today_wib():
+    return (datetime.now(timezone.utc) + timedelta(hours=7)).date()
+
+
+def _load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _save_json_atomic(path, data):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def load_alert_state():
+    st = _load_json(STATE_FILE, {})
+    if not isinstance(st, dict):
+        return {}
+    st.setdefault("forex", {})
+    st.setdefault("sniper", {})
+    return st
+
+
+def save_alert_state(st):
+    try:
+        _save_json_atomic(STATE_FILE, st)
+    except Exception:
+        traceback.print_exc()
+
+
+def load_optout():
+    d = _load_json(OPTOUT_FILE, {})
+    ids = d.get("chat_ids") if isinstance(d, dict) else None
+    return set(int(x) for x in ids) if isinstance(ids, list) else set()
+
+
+def save_optout(ids):
+    try:
+        _save_json_atomic(OPTOUT_FILE, {"chat_ids": sorted(int(x) for x in ids)})
+    except Exception:
+        traceback.print_exc()
+
+
+def is_subscribed(chat_id):
+    try:
+        return int(chat_id) not in load_optout()
+    except Exception:
+        return False
+
+
+def subscribe(chat_id):
+    ids = load_optout()
+    if int(chat_id) in ids:
+        ids.discard(int(chat_id))
+        save_optout(ids)
+        return True
+    return False
+
+
+def unsubscribe(chat_id):
+    ids = load_optout()
+    if int(chat_id) not in ids:
+        ids.add(int(chat_id))
+        save_optout(ids)
+        return True
+    return False
+
+
+def _load_seen_member_ids():
+    d = _load_json(SEEN_MEMBERS_FILE, {})
+    ids = d.get("member_ids") if isinstance(d, dict) else None
+    return set(int(x) for x in ids) if isinstance(ids, list) else set()
+
+
+def check_new_members(send_text, members):
+    """Umumkan member BARU ke subscriber aktif — SATU DM per member baru.
+
+    Hanya id member aktif (Pro/VIP, tidak suspend/expired) yang belum pernah
+    terlihat di seen_members.json yang diumumkan. File seen pertama kali
+    dibuat DIAM-DIAM dari member yang sudah ada, supaya member lama (mis.
+    owner) TIDAK pernah memicu pengumuman. Best-effort: TIDAK PERNAH raise,
+    gagal kirim tidak boleh merusak alert loop."""
+    try:
+        active = []
+        for m in members or []:
+            try:
+                if m.get("suspended"):
+                    continue
+                exp = date.fromisoformat(str(m.get("expires_at"))[:10])
+                if (exp - _today_wib()).days < 0 or m.get("status") == "expired":
+                    continue
+                if (m.get("tier") or "").lower() not in ("pro", "vip"):
+                    continue
+                if m.get("id") is None:
+                    continue
+                active.append(m)
+            except Exception:
+                continue
+        seen = _load_seen_member_ids()
+        current_ids = sorted(int(m["id"]) for m in active)
+        if not seen:
+            _save_json_atomic(SEEN_MEMBERS_FILE, {"member_ids": current_ids})
+            print("[members] seen_members.json dibuat, tanpa pengumuman", flush=True)
+            return
+        new = [m for m in active if int(m["id"]) not in seen]
+        if not new:
+            return
+        targets = sorted(active_subscriber_ids(members))
+        for m in sorted(new, key=lambda x: str(x.get("created_at") or "")):
+            username = (m.get("telegram_username") or "").strip()
+            if not username:
+                continue
+            tier = (m.get("tier") or "").upper()
+            text = (f"🎉 @{username} baru bergabung sebagai {tier} "
+                    "di E.C.T Circle. Selamat datang! 🤝")
+            for chat_id in targets:
+                try:
+                    send_text(chat_id, text)
+                except Exception:
+                    traceback.print_exc()
+            print(f"[members] join baru @{username} ({tier}) diumumkan "
+                  f"-> {len(targets)} chat", flush=True)
+        _save_json_atomic(SEEN_MEMBERS_FILE, {"member_ids": current_ids})
+    except Exception:
+        traceback.print_exc()
+
+
+def active_subscriber_ids(members):
+    """Chat ID member aktif Pro/VIP (tidak suspend, tidak expired) + owner,
+    dikurangi yang opt-out. Aturan kedaluwarsa sama seperti check_access
+    di poller."""
+    today = _today_wib()
+    out = set()
+    for m in members or []:
+        try:
+            if m.get("suspended"):
+                continue
+            exp = date.fromisoformat(str(m.get("expires_at"))[:10])
+            if (exp - today).days < 0 or m.get("status") == "expired":
+                continue
+            if (m.get("tier") or "").lower() not in ("pro", "vip"):
+                continue
+            tid = m.get("telegram_id")
+            if tid:
+                out.add(int(tid))
+        except Exception:
+            continue
+    out.add(OWNER_CHAT_ID)
+    return out - load_optout()
+
+
+def _read_sync_token():
+    """SYNC_TOKEN dari .env.production.local (file chmod 600).
+    TIDAK PERNAH di-print ke stdout/log."""
+    try:
+        with open(ENV_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("SYNC_TOKEN="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+    except Exception:
+        pass
+    return ""
+
+
+def _json_safe(obj):
+    """Ubah panel sniper jadi JSON-safe: pandas Timestamp / numpy number
+    dari build_sniper_panel() tidak bisa di-serialize json.dumps bawaan."""
+    import datetime as _dt
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (_dt.datetime, _dt.date)):
+        return str(obj)
+    # pandas Timestamp & numpy scalar: punya .item() / bukan tipe dasar
+    if obj.__class__.__module__.startswith(("pandas", "numpy")):
+        try:
+            return obj.item()
+        except Exception:
+            return str(obj)
+    return obj
+
+
+def push_sniper_snapshot(panel):
+    """Kirim panel sniper ke POST /api/sniper/latest. Best-effort:
+    return True bila 200, False bila gagal — TIDAK PERNAH raise."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            print("[alerts] SYNC_TOKEN tidak ditemukan, snapshot dilewati", flush=True)
+            return False
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/sniper/latest",
+            data=json.dumps(_json_safe(panel)).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status == 200
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] push snapshot gagal: {e}", flush=True)
+        return False
+
+
+def push_alert_history(payload):
+    """Kirim satu alert yang baru terkirim ke POST /api/alerts (riwayat
+    website, cap 100 FIFO). Best-effort: return True bila 200, False bila
+    gagal — TIDAK PERNAH raise, gagal kirim tidak boleh merusak alert."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            print("[alerts] SYNC_TOKEN tidak ditemukan, history dilewati", flush=True)
+            return False
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/alerts",
+            data=json.dumps(_json_safe(payload)).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            ok = r.status == 200
+            print(f"[alerts] history {payload.get('source')} {payload.get('symbol')} "
+                  f"{'tersimpan' if ok else 'gagal'}", flush=True)
+            return ok
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] push history gagal: {e}", flush=True)
+        return False
+
+
+def _fmt(v, dec):
+    return f"{v:,.{dec}f}"
+
+
+def _forex_alert_text(sym, verdict, ta, plan):
+    """Satu pesan lengkap, dikirim sekali — TIDAK PERNAH diedit sesudahnya.
+    Format rapi: judul + skor, satu nilai per baris, lalu peringatan.
+    (Dulu ada garis "-" pemisah dan arah LONG/SHORT; dirapikan 2026-12-02:
+    tanpa "-", arah BUY/SELL seperti yang member kenal.)"""
+    score = ta.get("score")
+    unit = "$" if sym == "XAU/USD" else "pips"
+    direction = "🟢 BUY" if verdict == "LONG" else "🔴 SELL"
+    return (
+        f"🔔 ALERT FOREX — {sym} {direction}"
+        + (f" (skor {score}/10)" if score is not None else "")
+        + f"\nEntry: {plan.entry}"
+        f"\nTP: {plan.tp} (+{plan.tp_dist} {unit})"
+        f"\nSL: {plan.sl} (-{plan.sl_dist} {unit})"
+        f"\nRR: 1:{plan.rr}"
+        "\n\n⚠️ Alasan: Sinyal rapuh — skor di ambang batas, bisa berubah "
+        "dalam hitungan menit. Jangan kejar harga; analisa lengkap di "
+        f"website: {SITE_URL}/engine"
+    )
+
+
+def _sniper_alert_text(panel):
+    """Sama: satu pesan lengkap, dikirim sekali, tanpa garis pemisah."""
+    sig = panel["signal"]
+    dec = panel["dec"]
+    emoji = "🟢 BUY" if sig["direction"] == "BUY" else "🔴 SELL"
+    return (
+        f"🎯 ALERT ANALISA — {panel['symbol']} M30 {emoji} "
+        f"({sig['bars_ago']} bars ago @ {sig['time_wib']})\n"
+        f"Entry: {_fmt(sig['entry'], dec)}\n"
+        f"SL: {_fmt(sig['sl'], dec)}\n"
+        f"TP1: {_fmt(sig['tp1'], dec)} (+1R)\n"
+        f"TP2: {_fmt(sig['tp2'], dec)} (+2R)\n"
+        f"TP3: {_fmt(sig['tp3'], dec)} (+3R)\n"
+        "\n⚠️ Sinyal dari bar yang sudah tutup; harga bisa sudah bergerak. "
+        "Jangan kejar harga; detail lengkap di website: "
+        f"{SITE_URL}/sniper"
+    )
+
+
+def _is_new(last, key, now_iso):
+    """True bila belum pernah di-alert, atau kuncinya berubah, atau alert
+    terakhir sudah lebih dari REALERT_AFTER_HOURS jam."""
+    if not last:
+        return True
+    if last.get("key") != key:
+        return True
+    try:
+        last_t = datetime.fromisoformat(last.get("alerted_at", ""))
+        if (datetime.now(timezone.utc) - last_t) > timedelta(hours=REALERT_AFTER_HOURS):
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def scan_and_alert(send_text, members):
+    """Satu putaran scan: forex + sniper, kirim alert baru ke subscriber,
+    push snapshot sniper XAU/USD ke website. Tidak pernah raise."""
+    from forex_ta_engine import analyse_symbol_forex_v2 as analyse_forex
+    from sniper import build_sniper_panel
+
+    state = load_alert_state()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    targets = sorted(active_subscriber_ids(members))
+    if not targets:
+        print("[alerts] tidak ada subscriber aktif, scan dilewati", flush=True)
+        return
+
+    def _send_all(text):
+        for chat_id in targets:
+            try:
+                send_text(chat_id, text)
+            except Exception:
+                traceback.print_exc()
+
+    # --- Forex (paralel, 4 pair) ---
+    try:
+        import yaml
+        with open(os.path.join(BASE, "config.yaml")) as f:
+            config = yaml.safe_load(f)
+        pairs = ((config.get("forex") or {}).get("pairs")
+                 or ["EUR/USD", "GBP/USD", "USD/JPY", "XAU/USD"])
+    except Exception:
+        pairs = ["EUR/USD", "GBP/USD", "USD/JPY", "XAU/USD"]
+
+    def _one_fx(sym):
+        try:
+            txt, ta, plan = analyse_forex(sym, "15m")
+            return sym, ta, plan
+        except Exception as e:  # noqa: BLE001
+            print(f"[alerts] forex {sym} gagal: {e}", flush=True)
+            return sym, None, None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        fx_results = list(ex.map(_one_fx, pairs))
+    for sym, ta, plan in fx_results:
+        if not plan or plan.verdict not in ("LONG", "SHORT"):
+            continue
+        key = f"{plan.verdict}@{plan.entry}"
+        if not _is_new(state["forex"].get(sym), key, now_iso):
+            continue
+        _send_all(_forex_alert_text(sym, plan.verdict, ta, plan))
+        state["forex"][sym] = {"key": key, "verdict": plan.verdict,
+                               "entry": plan.entry, "alerted_at": now_iso}
+        print(f"[alerts] forex {sym} {plan.verdict} @{plan.entry} -> {len(targets)} chat", flush=True)
+        push_alert_history({
+            "source": "forex",
+            "symbol": sym,
+            "direction": "BUY" if plan.verdict == "LONG" else "SELL",
+            "score": ta.get("score"),
+            "entry": plan.entry,
+            "tp": plan.tp,
+            "sl": plan.sl,
+            "rr": f"1:{plan.rr}",
+            "note": "Sinyal rapuh — skor di ambang batas, bisa berubah dalam hitungan menit. Jangan kejar harga.",
+        })
+
+    # --- Sniper (XAU/USD + EUR/USD) ---
+    for sym in SNIPER_ALERT_SYMBOLS:
+        try:
+            panel = build_sniper_panel(sym)
+        except Exception as e:  # noqa: BLE001
+            print(f"[alerts] sniper {sym} gagal: {e}", flush=True)
+            continue
+        if sym in SNIPER_SNAPSHOT_SYMBOLS:
+            push_sniper_snapshot(panel)
+        sig = panel.get("signal")
+        if not sig:
+            continue
+        key = f"{sig['direction']}@{sig['entry']}@{sig.get('time_utc', '')}"
+        if not _is_new(state["sniper"].get(sym), key, now_iso):
+            continue
+        _send_all(_sniper_alert_text(panel))
+        state["sniper"][sym] = {"key": key, "direction": sig["direction"],
+                                "entry": sig["entry"], "alerted_at": now_iso}
+        print(f"[alerts] sniper {sym} {sig['direction']} @{sig['entry']} -> {len(targets)} chat", flush=True)
+        push_alert_history({
+            "source": "sniper",
+            "symbol": sym,
+            "direction": sig["direction"],
+            "score": None,
+            "entry": sig["entry"],
+            "tp": sig["tp1"],
+            "tp2": sig["tp2"],
+            "tp3": sig["tp3"],
+            "sl": sig["sl"],
+            "rr": "1:1",
+            "note": "Sinyal dari bar yang sudah tutup; harga bisa sudah bergerak. Jangan kejar harga.",
+        })
+
+    save_alert_state(state)
+
+
+def alert_loop(send_text, get_members, interval_minutes=15):
+    """Loop background (thread daemon dari poller): scan tiap interval."""
+    print(f"[alerts] loop jalan, scan tiap {interval_minutes} mnt", flush=True)
+    while True:
+        try:
+            check_new_members(send_text, get_members())
+            scan_and_alert(send_text, get_members())
+        except Exception:
+            traceback.print_exc()
+        time.sleep(interval_minutes * 60)

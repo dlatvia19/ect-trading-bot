@@ -1,0 +1,34 @@
+[
+  {
+    "time_utc": "2026-11-22T20:04:06",
+    "mode": "forex-paper",
+    "symbol": "USD/JPY",
+    "timeframe": "15m",
+    "verdict": "SHORT",
+    "entry": 158.51199,
+    "tp": 158.34569,
+    "sl": 158.62286,
+    "tp_dist": 16.63,
+    "sl_dist": 11.09,
+    "rr": 1.5,
+    "rsi14": 40.72,
+    "score": -4,
+    "note": "SINYAL PAPER FOREX \u2014 eksekusi manual di broker user, bot tidak eksekusi"
+  },
+  {
+    "time_utc": "2026-11-22T20:16:02",
+    "mode": "forex-paper",
+    "symbol": "USD/JPY",
+    "timeframe": "15m",
+    "verdict": "SHORT",
+    "entry": 158.51199,
+    "tp": 158.34569,
+    "sl": 158.62286,
+    "tp_dist": 16.63,
+    "sl_dist": 11.09,
+    "rr": 1.5,
+    "rsi14": 40.72,
+    "score": -4,
+    "note": "SINYAL PAPER FOREX \u2014 eksekusi manual di broker user, bot tidak eksekusi"
+  }
+]

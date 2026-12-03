@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+members.json
+alerts_state.json
+alerts_optout.json
+autopilot_state.json
+seen_members.json
+sniper_signals.json
+sniper_panel.png

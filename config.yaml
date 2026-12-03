@@ -1,0 +1,71 @@
+# Trading Bot — config
+# Exchange: Binance. Spot dulu (default), futures bisa diaktifkan nanti
+# dengan mengubah market_type ke "futures" — JANGAN aktifkan futures
+# sebelum paham leverage & liquidation.
+exchange: binance
+market_type: spot          # spot | futures (futures = opsional, nanti)
+paper_trading: true        # true = sinyal + paper trade saja, TIDAK ada uang asli
+
+# Watchlist — persis 5 pair ini saja, sesuai konfirmasi user 2026-11-23.
+# Alasan: likuid, volatilitas relatif rendah, gampang dianalisa.
+# Dihindari sengaja: DOT/ATOM/AVAX — quote volume < $10M/24h, tipis.
+pairs:
+  - BTC/USDT
+  - ETH/USDT
+  - SOL/USDT
+  - XRP/USDT
+  - BNB/USDT
+
+timeframes:
+  - 5m
+  - 15m
+  - 1h
+default_timeframe: 15m
+
+# Data publik Binance.
+# Catatan teknis (VM ini): api.binance.com mengembalikan 451
+# "restricted location", tapi data-api.binance.vision jalan.
+# Jadi URL publik di-override ke binance.vision; api.binance.com
+# tetap dicoba sebagai fallback kedua.
+public_data_urls:
+  - https://data-api.binance.vision/api/v3
+  - https://api.binance.com/api/v3
+
+# Risk management — scalping tipis-tipis, modal $10 (user, 2026-11-23)
+# Untung dikit aja, jangan tamak: TP 0.7% = +$0.07, SL 0.5% = -$0.05
+# per trade. Posisi spot memakai penuh modal $10 (min notional ~$10).
+capital_usd: 10.0
+risk_per_trade: 0.01        # 1% modal per trade (acuan sizing; spot pakai penuh $10)
+tp_pct: 0.007               # TP tipis 0.7%
+sl_pct: 0.005               # SL 0.5%  (RR ~1:1.4, target 1:1.5 via ATR)
+max_trades_per_day: 3
+min_confluence: 3           # |score| minimal untuk sinyal LONG/SHORT
+
+# Autopilot — PAPER ONLY. File ini default OFF; /auto on di Telegram
+# yang menyalakan (tersimpan di autopilot_state.json).
+autopilot:
+  enabled: false
+  scan_interval_minutes: 15
+  max_daily_loss_pct: 0.02  # 2% modal = $0.20/hari, kena = stop hari itu
+  max_open_positions: 1
+  only_long_spot: true      # spot tidak bisa short, SHORT dilewati autopilot
+
+# Fundamental filter
+funding_extreme_pct: 0.001  # 0.1% — di atas ini = BLOCK
+
+# Forex — ANALISA DULU, eksekusi manual (2026-11-23).
+# Data: Yahoo Finance chart API v8 (publik, tanpa key).
+# XAU/USD memakai GC=F (gold futures) sebagai proxy emas.
+# TIDAK ada broker, TIDAK ada leverage, TIDAK ada eksekusi otomatis.
+forex:
+  pairs:
+    - EUR/USD
+    - GBP/USD
+    - USD/JPY
+    - XAU/USD
+  default_timeframe: 15m
+  tp_pips: 10.0             # majors: TP 10 pips
+  sl_pips: 7.0              # majors: SL 7 pips (RR ~1:1.4)
+  xau_tp_usd: 3.0           # XAU/USD: TP $3.00
+  xau_sl_usd: 2.0           # XAU/USD: SL $2.00
+  paper_only: true          # sinyal paper saja, eksekusi manual user
