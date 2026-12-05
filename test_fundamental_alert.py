@@ -134,6 +134,19 @@ r = fa.evaluate_with_actual(ev("CPI y/y", "3.0%"), 3.3)
 check("CPI +0.3pp >= 0.2 -> alert", r["alert"] is True)
 r = fa.evaluate_with_actual(ev("Unemployment Rate", "4.1%"), 4.1)
 check("UNRATE sama persis -> tidak alert", r["alert"] is False)
+# Batas persis di ambang (bug live NFP 4 Des 2026): float 4.0-4.1 =
+# -0.09999999999999964, harus tetap alert (pengangguran turun = USD KUAT).
+r = fa.evaluate_with_actual(ev("Unemployment Rate", "4.1%"), 4.0)
+check("UNRATE 4.0 vs 4.1 persis ambang -> alert KUAT",
+      r["alert"] is True and r["usd_bias"] == "KUAT", str(r))
+r = fa.evaluate_with_actual(ev("Unemployment Rate", "4.1%"), 4.2)
+check("UNRATE 4.2 vs 4.1 persis ambang -> alert LEMAH",
+      r["alert"] is True and r["usd_bias"] == "LEMAH", str(r))
+r = fa.evaluate_with_actual(ev("CPI y/y", "3.0%"), 2.8)
+check("CPI 2.8 vs 3.0 persis ambang -> alert LEMAH",
+      r["alert"] is True and r["usd_bias"] == "LEMAH", str(r))
+r = fa.evaluate_with_actual(ev("Non-Farm Employment Change", "92K"), 122.0)
+check("NFP +30K persis ambang -> alert", r["alert"] is True, str(r))
 r = fa.evaluate_with_actual(ev("Non-Farm Employment Change", ""), 150.0)
 check("tanpa forecast -> tidak alert", r["alert"] is False and r["reason"] == "tanpa forecast")
 check("event tak dikenal -> None",

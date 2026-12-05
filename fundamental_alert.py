@@ -404,7 +404,10 @@ def evaluate_with_actual(event: dict, actual: float):
         return {"alert": False, "reason": "tanpa forecast",
                 "title": event["title"]}
     surprise = actual - forecast
-    if abs(surprise) < cfg["threshold"]:
+    # Epsilon: kejutan persis di ambang (mis. UNRATE 4.0 vs fc 4.1 =
+    # -0.09999999999999964 dalam float) harus tetap alert, bukan lolos
+    # sebagai "di bawah ambang" (bug live NFP 4 Des 2026).
+    if abs(surprise) < cfg["threshold"] - 1e-9:
         return {"alert": False, "reason": "di bawah ambang",
                 "title": event["title"], "actual": actual,
                 "forecast": forecast, "surprise": surprise}
