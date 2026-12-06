@@ -13,7 +13,10 @@ Aturan (sesuai keputusan user, modal $10, Binance SPOT):
   mencatat paper SHORT sebagai simulasi saja.
 - Scan tiap 15 menit (paralel, 5 pair), monitor posisi tiap 60 detik.
 - State di autopilot_state.json (enabled default OFF, chat_id, posisi
-  terbuka, counter harian). Counter reset tiap 00:00 UTC.
+  terbuka, counter harian). Counter reset tiap 00:00 WIB (hari user),
+  BUKAN UTC — reset UTC jam 07:00 WIB pernah menghapus rugi pagi itu
+  dari counter (6 Des 2026: 2x SL SOL 05:35+06:02 WIB total -$0,27,
+  lalu autopilot buka posisi baru 07:19 WIB karena counter ke-reset).
 
 Dipakai dua cara:
   1. Dari poll_bot.py: run_loop(notify) di thread terpisah.
@@ -30,7 +33,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace as dc_replace
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -50,6 +53,15 @@ API_BINANCE = "https://api.binance.com/api/v3"
 
 _LOCK = threading.Lock()
 
+# Hari trading dihitung WIB (UTC+7, tanpa DST), bukan UTC.
+WIB = timezone(timedelta(hours=7))
+
+# Exit SL bisa lewat dari harga SL karena monitor cek tiap 60 dtk
+# (6 Des 2026: risk tercatat $0,1117/$0,1123, rugi nyata
+# $0,1379/$0,1306). Cadangan risiko trade baru dikali buffer ini
+# saat dicek terhadap batas rugi harian.
+SLIPPAGE_BUFFER = 1.25
+
 
 # ---------------------------------------------------------------- state
 
@@ -59,7 +71,7 @@ def default_state() -> dict:
         "chat_id": 5549247124,  # dari log poller: chat user yang /start
         "open_position": None,
         "trades_today": 0,
-        "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "day": datetime.now(WIB).strftime("%Y-%m-%d"),
         "daily_pnl_usd": 0.0,
         "last_scan_utc": None,
         "last_scan_summary": None,
@@ -92,7 +104,7 @@ def load_config() -> dict:
 
 
 def _today() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return datetime.now(WIB).strftime("%Y-%m-%d")
 
 
 def reset_if_new_day(st: dict) -> dict:
@@ -107,6 +119,18 @@ def max_daily_loss_usd(config: dict) -> float:
     ap = (config.get("autopilot") or {})
     pct = ap.get("max_daily_loss_pct", 0.02)
     return round(config.get("capital_usd", 10.0) * pct, 2)
+
+
+def daily_loss_guard_blocks(st: dict, config: dict,
+                            new_risk_usd: float = 0.0) -> bool:
+    """True kalau posisi baru tidak boleh dibuka karena batas rugi harian.
+
+    Bukan cuma PnL terealisasi yang dicek: risiko trade baru (x buffer
+    slippage) ikut dicadangkan. Tanpa ini, PnL -$0,14 masih lolos lalu
+    trade berikutnya yang SL menembus batas -$0,20 (kejadian 6 Des 2026).
+    """
+    worst = st.get("daily_pnl_usd", 0.0) - new_risk_usd * SLIPPAGE_BUFFER
+    return worst < -max_daily_loss_usd(config)
 
 
 # ---------------------------------------------------------------- analysis
@@ -187,7 +211,7 @@ def open_paper_position(plan, config: dict, st: dict, source: str,
         return None
     if st.get("trades_today", 0) >= config.get("max_trades_per_day", 3):
         return None
-    if st.get("daily_pnl_usd", 0.0) <= -max_daily_loss_usd(config):
+    if daily_loss_guard_blocks(st, config, plan.risk_usd):
         return None
     rec = record_paper_trade(plan, config, note=f"paper — {source}, no real money")
     pos = {
@@ -313,9 +337,11 @@ def scan_once(config: dict, st: dict, dry_run: bool = False,
         if st.get("trades_today", 0) >= config.get("max_trades_per_day", 3):
             skipped.append(f"{r['symbol']}: limit {config.get('max_trades_per_day', 3)} trade/hari kena")
             continue
-        if st.get("daily_pnl_usd", 0.0) <= -max_daily_loss_usd(config):
-            skipped.append(f"{r['symbol']}: stop rugi harian kena "
-                           f"(${st['daily_pnl_usd']:+.2f})")
+        if daily_loss_guard_blocks(st, config, plan.risk_usd):
+            skipped.append(f"{r['symbol']}: stop rugi harian kena / risiko "
+                           f"trade baru menembus batas "
+                           f"(PnL hari ini ${st['daily_pnl_usd']:+.2f}, "
+                           f"risiko ${plan.risk_usd:.2f})")
             continue
         pos = open_paper_position(plan, config, st, source="auto", notify=notify)
         if pos:
