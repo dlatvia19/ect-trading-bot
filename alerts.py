@@ -7,6 +7,9 @@ di website, Telegram hanya push alert ke member aktif yang berlangganan.
 - Scan forex TA engine v2 (4 pair) + sniper HalfTrend M30 (XAU/USD, EUR/USD).
 - Alert HANYA bila setup BARU (verdict/direction atau entry berubah dari
   alert terakhir) atau alert terakhir sudah >6 jam — tidak ada spam tiap scan.
+- Alert "sinyal gugur" SEKALI bila pair yang ter-alert LONG/SHORT berubah
+  WAIT atau berbalik arah (state dibersihkan sesudahnya); state basi
+  >12 jam dibersihkan diam-diam tanpa alert.
 - Penerima: member aktif Pro/VIP dari members.json (sync 5 menit) yang
   tidak opt-out, + owner. Non-member tidak dapat apa-apa.
 - Snapshot sniper XAU/USD di-push ke POST /api/sniper/latest (Bearer
@@ -35,6 +38,12 @@ SNIPER_SNAPSHOT_SYMBOLS = ["XAU/USD"]  # yang di-push ke website (satu record)
 SNIPER_ALERT_SYMBOLS = ["XAU/USD", "EUR/USD"]
 OWNER_CHAT_ID = 5549247124
 REALERT_AFTER_HOURS = 6
+# Alert "sinyal gugur" hanya dikirim bila alert aslinya masih segar
+# (<=12 jam, alerted_at ter-refresh tiap re-alert 6 jam). State basi
+# lebih tua dari itu (mis. sinyal Jumat yang baru ketahuan mati Senin)
+# dibersihkan diam-diam — member tidak di-spam soal sinyal kuno yang
+# sejak awal sudah diperingatkan rapuh.
+GUGUR_MAX_AGE_HOURS = 12
 
 
 def _today_wib():
@@ -406,6 +415,119 @@ def _is_new(last, key, now_iso):
     return False
 
 
+def _gugur_alert_text(sym, prev_verdict, prev_entry, price, flipped_to=None):
+    """Pemberitahuan sinyal sebelumnya gugur — satu pesan, sekali kirim.
+    flipped_to diisi verdict baru bila arah berbalik (alert sinyal baru
+    menyusul sesudah pesan ini)."""
+    prev_dir = "BUY" if prev_verdict == "LONG" else "SELL"
+    if flipped_to:
+        new_dir = "BUY" if flipped_to == "LONG" else "SELL"
+        status = f"sekarang berbalik arah jadi {new_dir} (alert baru menyusul)"
+    else:
+        status = "sekarang WAIT / tidak valid lagi"
+    text = (
+        f"⚠️ SINYAL GUGUR — {sym}\n"
+        f"Alert {prev_dir} sebelumnya"
+        + (f" @ {prev_entry}" if prev_entry is not None else "")
+        + f" sudah gugur: {status}."
+    )
+    if price is not None:
+        text += f"\nHarga sekarang: {price}"
+    text += (
+        "\nJangan dipakai entry lagi ya bro."
+        "\n\n📝 Sinyal paper — bukan jaminan profit. Analisa lengkap di "
+        f"website: {SITE_URL}/engine"
+    )
+    return text
+
+
+def _alert_age_hours(last, now=None):
+    """Umur alert terakhir dalam jam; None bila tidak bisa dibaca."""
+    try:
+        last_t = datetime.fromisoformat(last.get("alerted_at", ""))
+        return ((now or datetime.now(timezone.utc)) - last_t).total_seconds() / 3600
+    except Exception:
+        return None
+
+
+def forex_transition(last, verdict, now=None):
+    """Keputusan transisi sinyal forex untuk satu pair.
+
+    Return salah satu:
+    - "gugur": alert LONG/SHORT sebelumnya mati (verdict WAIT) dan masih
+      segar -> kirim SATU alert gugur, lalu bersihkan state.
+    - "clear": alert sebelumnya mati tapi sudah basi (>GUGUR_MAX_AGE_HOURS)
+      -> bersihkan state diam-diam, tanpa alert.
+    - "flip": arah berbalik LONG<->SHORT -> kirim alert gugur dulu,
+      lalu alert sinyal baru seperti biasa.
+    - "none": tidak ada pemberitahuan gugur (termasuk verdict sama,
+      WAIT tanpa alert sebelumnya, atau verdict tidak dikenal).
+    """
+    if not last or last.get("verdict") not in ("LONG", "SHORT"):
+        return "none"
+    if verdict == "WAIT":
+        age = _alert_age_hours(last, now)
+        if age is not None and age > GUGUR_MAX_AGE_HOURS:
+            return "clear"
+        return "gugur"
+    if verdict in ("LONG", "SHORT") and verdict != last.get("verdict"):
+        return "flip"
+    return "none"
+
+
+def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count):
+    """Satu hasil scan forex: alert sinyal baru / gugur / flip.
+
+    Perilaku alert sinyal baru sama persis seperti sebelumnya (hanya bila
+    _is_new). Tambahannya: transisi ke WAIT atau berbalik arah dari alert
+    sebelumnya memicu satu alert gugur dan state dibersihkan/diupdate
+    supaya tidak berulang tiap scan. plan None (analisa gagal) tidak
+    pernah menyatakan sinyal gugur — data gagal bukan sinyal mati."""
+    if not plan:
+        return
+    last = state["forex"].get(sym)
+    transition = forex_transition(last, plan.verdict)
+    price = (ta or {}).get("price")
+    if transition == "gugur":
+        send_all(_gugur_alert_text(sym, last.get("verdict"),
+                                   last.get("entry"), price))
+        state["forex"].pop(sym, None)
+        print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> WAIT "
+              f"-> {targets_count} chat", flush=True)
+        return
+    if transition == "clear":
+        state["forex"].pop(sym, None)
+        print(f"[alerts] forex {sym} state basi {last.get('verdict')} "
+              f"dibersihkan diam-diam (WAIT)", flush=True)
+        return
+    if plan.verdict not in ("LONG", "SHORT"):
+        return
+    if transition == "flip":
+        send_all(_gugur_alert_text(sym, last.get("verdict"),
+                                   last.get("entry"), price,
+                                   flipped_to=plan.verdict))
+        print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> "
+              f"flip {plan.verdict} -> {targets_count} chat", flush=True)
+    key = f"{plan.verdict}@{plan.entry}"
+    if not _is_new(last, key, now_iso):
+        return
+    send_all(_forex_alert_text(sym, plan.verdict, ta, plan))
+    state["forex"][sym] = {"key": key, "verdict": plan.verdict,
+                           "entry": plan.entry, "alerted_at": now_iso}
+    print(f"[alerts] forex {sym} {plan.verdict} @{plan.entry} -> {targets_count} chat", flush=True)
+    push_alert_history({
+        "source": "forex",
+        "symbol": sym,
+        "direction": "BUY" if plan.verdict == "LONG" else "SELL",
+        "score": ta.get("score"),
+        "entry": plan.entry,
+        "tp": plan.tp,
+        "sl": plan.sl,
+        "rr": f"1:{plan.rr}",
+        "note": "Sinyal rapuh — skor di ambang batas, bisa berubah dalam hitungan menit. Jangan kejar harga.",
+    })
+
+
 def scan_and_alert(send_text, members):
     """Satu putaran scan: forex + sniper, kirim alert baru ke subscriber,
     push snapshot sniper XAU/USD ke website. Tidak pernah raise."""
@@ -450,26 +572,8 @@ def scan_and_alert(send_text, members):
     with ThreadPoolExecutor(max_workers=4) as ex:
         fx_results = list(ex.map(_one_fx, pairs))
     for sym, ta, plan in fx_results:
-        if not plan or plan.verdict not in ("LONG", "SHORT"):
-            continue
-        key = f"{plan.verdict}@{plan.entry}"
-        if not _is_new(state["forex"].get(sym), key, now_iso):
-            continue
-        _send_all(_forex_alert_text(sym, plan.verdict, ta, plan))
-        state["forex"][sym] = {"key": key, "verdict": plan.verdict,
-                               "entry": plan.entry, "alerted_at": now_iso}
-        print(f"[alerts] forex {sym} {plan.verdict} @{plan.entry} -> {len(targets)} chat", flush=True)
-        push_alert_history({
-            "source": "forex",
-            "symbol": sym,
-            "direction": "BUY" if plan.verdict == "LONG" else "SELL",
-            "score": ta.get("score"),
-            "entry": plan.entry,
-            "tp": plan.tp,
-            "sl": plan.sl,
-            "rr": f"1:{plan.rr}",
-            "note": "Sinyal rapuh — skor di ambang batas, bisa berubah dalam hitungan menit. Jangan kejar harga.",
-        })
+        _process_forex_result(state, sym, ta, plan, now_iso,
+                              _send_all, len(targets))
 
     # --- Sniper (XAU/USD + EUR/USD) ---
     for sym in SNIPER_ALERT_SYMBOLS:
