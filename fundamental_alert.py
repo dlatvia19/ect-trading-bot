@@ -34,6 +34,12 @@ USD LEMAH -> BUY EUR/USD, BUY GBP/USD, SELL USD/JPY, BUY XAU/USD.
 
 Dipanggil alerts.scan_and_alert tiap 15 menit. Best-effort: TIDAK PERNAH
 raise — semua kegagalan network/API ditangkap dan dicatat.
+
+Modul ini juga memasang BLACKOUT pra-rilis (check_news_blackout, scan
+yang sama): event USD allowlist (EVENT_MAP + trio FOMC) yang rilisnya
+<=60 menit lagi -> news-lock EA sampai rilis+90 menit via
+POST /api/ea/news-lock, supaya EA tidak entry menembus spike berita.
+Blackout TIDAK butuh kunci FRED dan tidak mengirim alert ke member.
 """
 
 from __future__ import annotations
@@ -153,6 +159,37 @@ PAIR_SIGNALS = {
     "LEMAH": [("EUR/USD", "BUY"), ("GBP/USD", "BUY"),
               ("USD/JPY", "SELL"), ("XAU/USD", "BUY")],
 }
+
+# --- Blackout pra-rilis (news-lock EA) -------------------------------------
+# Alert fundamental di atas bersifat REAKTIF: news-lock EA baru dipasang
+# website 60 menit SETELAH alert tersimpan, dan FOMC tidak pernah
+# memicunya (tidak ada di EVENT_MAP — tidak ada seri FRED untuk suku
+# bunga). Jadi EA bisa entry semenit sebelum FOMC/CPI dan kena spike.
+# Blackout menutup celah itu dari sisi bot: event USD dalam allowlist
+# yang rilisnya <=60 menit lagi -> POST /api/ea/news-lock
+# until=rilis+90 menit; EA memveto entry BARU selama lock (posisi yang
+# sudah terbuka tetap jalan dengan SL/TP-nya). Endpoint diam: tanpa
+# alert/bell member, dan hanya memperpanjang lock (max), tidak pernah
+# memendekkan. Allowlist = judul EVENT_MAP + trio FOMC; sama seperti
+# alert fundamental, allowlist adalah gerbangnya dan impact FF hanya
+# metadata (ADP/Claims ditandai "Low" tapi tetap event besar).
+BLACKOUT_EXTRA_TITLES = (
+    "Federal Funds Rate",
+    "FOMC Statement",
+    "FOMC Press Conference",
+)
+BLACKOUT_LEAD_MINUTES = 60    # lock dipasang mulai <=60 mnt sebelum rilis
+BLACKOUT_TAIL_MINUTES = 90    # lock berlaku sampai 90 mnt sesudah rilis
+
+
+def _norm_title(title) -> str:
+    """Judul event dinormalisasi untuk pencocokan allowlist yang tahan
+    beda kapital/spasi dari XML ForexFactory."""
+    return " ".join(str(title or "").split()).casefold()
+
+
+BLACKOUT_TITLES = {_norm_title(t)
+                   for t in list(EVENT_MAP) + list(BLACKOUT_EXTRA_TITLES)}
 
 SITE_URL = "https://ect-terminal.vercel.app"
 
@@ -544,6 +581,7 @@ def load_fund_state():
     if not isinstance(st, dict):
         return {}
     st.setdefault("alerted", {})
+    st.setdefault("blackout", {})
     return st
 
 
@@ -628,6 +666,109 @@ def check_and_alert(send_all, push_history, now=None):
             except Exception:
                 traceback.print_exc()
         return {"sent": sent}
+    except Exception:
+        traceback.print_exc()
+        return {"skipped": "error"}
+
+
+# ---------------------------------------------------------------------------
+# Blackout pra-rilis: pasang news-lock EA sebelum event USD besar
+# ---------------------------------------------------------------------------
+
+def blackout_due(events, now_wib):
+    """Event allowlist USD yang sedang dalam jendela blackout
+    [rilis-60mnt, rilis+90mnt) -> [(event, until_wib)] urut waktu rilis.
+    Logika murni tanpa network/state — dipakai unit test. Batas akhir
+    eksklusif: pada rilis+90mnt lock sudah habis (until == now ditolak
+    endpoint), jadi tidak ada gunanya POST."""
+    due = []
+    for ev in events or []:
+        if ev.get("country") != "USD":
+            continue
+        if _norm_title(ev.get("title")) not in BLACKOUT_TITLES:
+            continue
+        rel = ev.get("release_wib")
+        if rel is None:
+            continue
+        until = rel + timedelta(minutes=BLACKOUT_TAIL_MINUTES)
+        if rel - timedelta(minutes=BLACKOUT_LEAD_MINUTES) <= now_wib < until:
+            due.append((ev, until))
+    due.sort(key=lambda p: p[0]["release_wib"])
+    return due
+
+
+def _blackout_key(ev) -> str:
+    """Kunci dedup per event per waktu rilis. Bila FF menggeser jadwal,
+    kunci berubah dan lock baru terpasang — aman karena endpoint hanya
+    memperpanjang (max), tidak pernah memendekkan."""
+    return f"{ev['title']}@{ev['release_wib'].strftime('%Y-%m-%dT%H:%M')}"
+
+
+def _prune_blackout_state(done: dict, now_wib):
+    """Buang catatan dedup yang lock-nya sudah lewat >48 jam supaya
+    fundamental_state.json tidak membengkak."""
+    cutoff = now_wib - timedelta(hours=48)
+    for key in list(done):
+        try:
+            until = datetime.fromisoformat(done[key].get("until", ""))
+            if until < cutoff:
+                del done[key]
+        except Exception:
+            del done[key]
+
+
+def check_news_blackout(post_lock, now=None, events=None):
+    """Pasang news-lock EA menjelang rilis USD besar (lihat catatan
+    BLACKOUT_* di atas). post_lock(until_wib) -> bool diinjeksi dari
+    alerts.py (token + POST /api/ea/news-lock di sana, sama seperti
+    pola send_all/push_history). Dedup per event di
+    fundamental_state.json["blackout"]: satu POST per event, dicatat
+    HANYA setelah POST sukses supaya scan berikutnya retry bila gagal.
+    Event serentak (trio FOMC) digabung satu POST dengan until terjauh.
+    Kalender diambil ulang di sini (fetch_ff_calendar + cache-nya sama
+    seperti alert fundamental; satu GET kecil ekstra per scan 15 menit).
+    Best-effort: TIDAK PERNAH raise. Return ringkasan untuk log."""
+    try:
+        if events is None:
+            try:
+                events = fetch_ff_calendar()
+            except Exception as e:  # noqa: BLE001
+                print(f"[blackout] kalender FF gagal: {e}", flush=True)
+                return {"skipped": "ff_error"}
+        now_wib = now or datetime.now(WIB)
+        due = blackout_due(events, now_wib)
+        if not due:
+            return {"locked": []}
+        state = load_fund_state()
+        done = state.setdefault("blackout", {})
+        fresh = [(ev, until) for ev, until in due
+                 if _blackout_key(ev) not in done]
+        if not fresh:
+            return {"locked": [],
+                    "dedup": [ev["title"] for ev, _ in due]}
+        until_max = max(until for _, until in fresh)
+        titles = ", ".join(ev["title"] for ev, _ in fresh)
+        try:
+            ok = bool(post_lock(until_max))
+        except Exception:
+            traceback.print_exc()
+            ok = False
+        if not ok:
+            print(f"[blackout] POST news-lock gagal ({titles}); "
+                  "retry scan berikutnya", flush=True)
+            return {"locked": [], "failed": titles}
+        for ev, until in fresh:
+            done[_blackout_key(ev)] = {
+                "until": until.isoformat(),
+                "posted_at": datetime.now(timezone.utc).isoformat(),
+            }
+        _prune_blackout_state(done, now_wib)
+        save_fund_state(state)
+        print(f"[blackout] news-lock sampai "
+              f"{until_max.strftime('%d %b %H:%M')} WIB ({titles})",
+              flush=True)
+        return {"locked": [ev["title"] for ev, _ in fresh],
+                "until": until_max.isoformat()}
     except Exception:
         traceback.print_exc()
         return {"skipped": "error"}

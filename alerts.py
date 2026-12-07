@@ -15,6 +15,11 @@ di website, Telegram hanya push alert ke member aktif yang berlangganan.
 - Snapshot sniper XAU/USD di-push ke POST /api/sniper/latest (Bearer
   SYNC_TOKEN, dibaca dari .env.production.local seperti sync_members_vercel.sh)
   di tiap scan — best-effort, gagal kirim tidak pernah melempar exception.
+- Blackout pra-rilis: tiap scan, fundamental_alert.check_news_blackout
+  memasang news-lock EA (POST /api/ea/news-lock) mulai <=60 menit sebelum
+  event USD besar (EVENT_MAP + trio FOMC) sampai 90 menit sesudah rilis,
+  supaya EA tidak entry menembus spike berita. Jalan terlepas dari ada
+  subscriber atau tidak; diam, tanpa alert member.
 
 Langganan alert: semua member aktif otomatis berlangganan; /berhenti di bot
 menambahkan chat_id ke alerts_optout.json, /start menghapusnya lagi.
@@ -287,6 +292,33 @@ def push_alert_history(payload):
         return False
 
 
+def push_news_lock(until_dt):
+    """Kirim POST /api/ea/news-lock {until} — blackout pra-rilis berita
+    besar: EA memveto entry baru sampai until_dt. Website hanya
+    memperpanjang lock (max), tidak pernah memendekkan, dan diam tanpa
+    alert/bell member. Best-effort: return True bila 200, False bila
+    gagal — TIDAK PERNAH raise, token tidak pernah di-log."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            print("[alerts] SYNC_TOKEN tidak ditemukan, news-lock dilewati", flush=True)
+            return False
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/ea/news-lock",
+            data=json.dumps({"until": until_dt.isoformat()}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status == 200
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] push news-lock gagal: {e}", flush=True)
+        return False
+
+
 def push_autopilot_status():
     """Kirim status autopilot paper ke POST /api/autopilot/status
     (kartu divisi Autopilot Crypto di /kantor-ai). Best-effort: return
@@ -531,6 +563,16 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
 def scan_and_alert(send_text, members):
     """Satu putaran scan: forex + sniper, kirim alert baru ke subscriber,
     push snapshot sniper XAU/USD ke website. Tidak pernah raise."""
+    # --- Blackout pra-rilis (news-lock EA) ---
+    # Jalan PERTAMA dan terlepas dari ada/tidaknya subscriber: yang
+    # dilindungi EA dari spike berita (FOMC/CPI/dll), bukan penerima
+    # alert. Best-effort, tidak pernah crash loop.
+    try:
+        import fundamental_alert
+        fundamental_alert.check_news_blackout(push_news_lock)
+    except Exception:
+        traceback.print_exc()
+
     from forex_ta_engine import analyse_symbol_forex_v2 as analyse_forex
     from sniper import build_sniper_panel
 
