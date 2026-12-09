@@ -507,6 +507,20 @@ def forex_transition(last, verdict, now=None):
     return "none"
 
 
+def _push_gugur_history(sym, prev_verdict, prev_entry, flipped_to=None):
+    """Sinyal gugur ikut ke website -> lonceng + bunyi HP member Pro/VIP.
+    Best-effort lewat push_alert_history (tidak pernah raise)."""
+    status = (f"sekarang berbalik arah jadi {'BUY' if flipped_to == 'LONG' else 'SELL'}"
+              if flipped_to else "sekarang WAIT / tidak valid lagi")
+    push_alert_history({
+        "source": "gugur",
+        "symbol": sym,
+        "direction": "BUY" if prev_verdict == "LONG" else "SELL",
+        "entry": prev_entry,
+        "note": f"Sinyal sebelumnya sudah gugur: {status}. Jangan dipakai entry lagi.",
+    })
+
+
 def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count):
     """Satu hasil scan forex: alert sinyal baru / gugur / flip.
 
@@ -523,6 +537,7 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
     if transition == "gugur":
         send_all(_gugur_alert_text(sym, last.get("verdict"),
                                    last.get("entry"), price))
+        _push_gugur_history(sym, last.get("verdict"), last.get("entry"))
         state["forex"].pop(sym, None)
         print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> WAIT "
               f"-> {targets_count} chat", flush=True)
@@ -538,6 +553,7 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
         send_all(_gugur_alert_text(sym, last.get("verdict"),
                                    last.get("entry"), price,
                                    flipped_to=plan.verdict))
+        _push_gugur_history(sym, last.get("verdict"), last.get("entry"), flipped_to=plan.verdict)
         print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> "
               f"flip {plan.verdict} -> {targets_count} chat", flush=True)
     key = f"{plan.verdict}@{plan.entry}"
