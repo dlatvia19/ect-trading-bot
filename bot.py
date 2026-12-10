@@ -67,7 +67,7 @@ def format_analysis(ta: dict, plan, fund: dict) -> str:
         lines.append("")
         lines.append("Tidak ada setup yang memenuhi syarat — jangan paksa entry.")
     lines.append("")
-    lines.append("⚠️ Sinyal bukan jaminan profit. Mode paper dulu.")
+    lines.append("⚠️ Sinyal bukan jaminan profit. Signal Real-time, eksekusi modal menyusul.")
     return "\n".join(lines)
 
 
@@ -93,10 +93,10 @@ def analyse_symbol(symbol: str, timeframe: str, config: dict) -> str:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Halo bro 👋 Bot analisa crypto (Binance, spot, paper mode).\n\n"
+        "Halo bro 👋 Bot analisa crypto (Signal Crypto — Harga & Analisa Real-time).\n\n"
         "/analisa BTC/USDT 15m — analisa 1 pair\n"
         "/sinyal — scan 5 pair watchlist\n"
-        "/paper — paper trade terakhir\n"
+        "/paper — hasil sinyal tercatat terakhir\n"
         "/status — mode & config\n\n"
         "⚠️ Sinyal bukan jaminan profit. Jangan pakai uang panas."
     )
@@ -139,18 +139,18 @@ async def cmd_paper(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         trades = []
     if not trades:
-        await update.message.reply_text("Belum ada paper trade. Jalankan /analisa dulu, lalu eksekusi paper via CLI.")
+        await update.message.reply_text("Belum ada hasil sinyal tercatat. Jalankan /analisa dulu.")
         return
     lines = [f"{t.get('time_utc','')[:19]} | {t['symbol']} {t['verdict']} @ ${t['entry']} TP ${t['tp']} SL ${t['sl']}"
              for t in trades[-5:]]
-    await update.message.reply_text("📒 Paper trades terakhir:\n" + "\n".join(lines))
+    await update.message.reply_text("📒 Hasil sinyal tercatat terakhir:\n" + "\n".join(lines))
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     config = load_config()
     await update.message.reply_text(
         f"Exchange: {config.get('exchange')} ({config.get('market_type')})\n"
-        f"Mode: {'PAPER (aman)' if config.get('paper_trading', True) else 'LIVE — hati-hati!'}\n"
+        f"Mode: {'Signal Real-time (eksekusi modal menyusul)' if config.get('paper_trading', True) else 'LIVE — hati-hati!'}\n"
         f"Watchlist: {', '.join(config['pairs'])}\n"
         f"TF default: {config.get('default_timeframe')} | Modal: ${config.get('capital_usd'):,.0f} "
         f"| Risiko/trade: {config.get('risk_per_trade', 0.01)*100:.0f}% | Max {config.get('max_trades_per_day')}/hari"

@@ -324,7 +324,7 @@ def format_sniper_text(panel: dict) -> str:
         f"bar terakhir tutup {panel['last_bar_time'][:16]} UTC)",
         "Spread: — (Yahoo tidak memberi spread)",
         "",
-        "📝 SINYAL PAPER — informasional saja, bot tidak auto-trading.",
+        "📝 SIGNAL REAL-TIME — informasional saja, bot tidak auto-trading.",
         "⚠️ Sinyal bukan jaminan profit. Statistik di atas dari histori, "
         "bukan janji hasil ke depan.",
     ]
@@ -447,7 +447,7 @@ def render_sniper_image(panel: dict, path: str) -> str:
     y = row("Harga terakhir", _f(panel["price"], dec), y)
     y = row("Spread", "—", y, MUT)
     y += 20
-    d.text((x0, y), "Sinyal paper — bukan jaminan profit. No repaint: hanya",
+    d.text((x0, y), "Signal Real-time — bukan jaminan profit. No repaint: hanya",
            font=font(20), fill=MUT)
     y += 28
     d.text((x0, y), "bar yang sudah tutup yang dipakai.",
@@ -480,7 +480,7 @@ def log_sniper_signal(panel: dict) -> dict | None:
         "tp1": sig["tp1"], "tp2": sig["tp2"], "tp3": sig["tp3"],
         "risk": sig["risk"], "trend": panel["trend"],
         "ht_line": panel["ht_line"], "atr": panel["atr"],
-        "note": "SINYAL PAPER — informasional, bot tidak auto-trading",
+        "note": "SIGNAL REAL-TIME — informasional, bot tidak auto-trading",
     }
     recs.append(rec)
     with open(LOG_PATH, "w") as f:

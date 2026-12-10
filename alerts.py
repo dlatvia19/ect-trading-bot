@@ -467,7 +467,7 @@ def _gugur_alert_text(sym, prev_verdict, prev_entry, price, flipped_to=None):
         text += f"\nHarga sekarang: {price}"
     text += (
         "\nJangan dipakai entry lagi ya bro."
-        "\n\n📝 Sinyal paper — bukan jaminan profit. Analisa lengkap di "
+        "\n\n📝 Signal Real-time — bukan jaminan profit. Analisa lengkap di "
         f"website: {SITE_URL}/engine"
     )
     return text

@@ -435,7 +435,7 @@ def format_forex_v2(ta: dict, plan: ForexPlanV2) -> str:
     else:
         lines += ["", "Tidak ada setup yang memenuhi syarat — jangan paksa entry."]
     lines += ["",
-              "📝 SINYAL PAPER FOREX — eksekusi manual di broker lu, bot tidak eksekusi.",
+              "📝 SIGNAL FOREX REAL-TIME — eksekusi manual di broker lu, bot tidak eksekusi.",
               "⚠️ Sinyal bukan jaminan profit. Jangan pakai uang panas."]
     return "\n".join(lines)
 

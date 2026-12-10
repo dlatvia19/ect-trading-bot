@@ -511,7 +511,7 @@ def format_alert_text(r: dict) -> str:
         lines.append(f"{s['symbol']} {emoji}")
     lines += [
         "",
-        "⚠️ Reaksi berita — volatil, spread melebar. Sinyal paper, "
+        "⚠️ Reaksi berita — volatil, spread melebar. Signal Real-time, "
         "eksekusi manual; bukan jaminan profit. "
         f"Riwayat: {SITE_URL}/alerts",
     ]

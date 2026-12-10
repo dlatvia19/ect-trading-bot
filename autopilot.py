@@ -290,7 +290,7 @@ def monitor_once(st: dict, notify=None) -> dict | None:
         verb = "kena TP" if hit == "tp_hit" else "kena SL"
         notify(f"{emoji} Posisi {out['symbol']} {out['verdict']} {verb}!\n"
                f"Entry ${out['entry']:,.4f} → keluar ${out['exit_price']:,.4f}\n"
-               f"P&L paper: ${out['pnl_usd']:+.4f} (bukan uang asli)")
+               f"Hasil sinyal tercatat: ${out['pnl_usd']:+.4f} (sinyal saja, eksekusi modal menyusul)")
     return out
 
 
@@ -348,7 +348,7 @@ def scan_once(config: dict, st: dict, dry_run: bool = False,
             opened = pos
             if notify:
                 notify(
-                    f"🤖 Autopilot ambil LONG {pos['symbol']} (paper)\n"
+                    f"🤖 Signal Crypto Real-time: LONG {pos['symbol']}\n"
                     f"Entry ${pos['entry']:,.4f} | TP ${pos['tp']:,.4f} (+{plan.tp_pct}%) | "
                     f"SL ${pos['sl']:,.4f} (-{plan.sl_pct}%)\n"
                     f"Qty {pos['qty']} | untung max ~${pos['qty'] * (pos['tp'] - pos['entry']):+.4f} | "

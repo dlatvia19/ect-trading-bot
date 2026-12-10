@@ -161,8 +161,8 @@ check("Actual/Forecast/Previous", "Actual: 150K" in t and "Forecast: 92K" in t a
 check("kejutan + arah", "Kejutan: +58K — USD KUAT" in t)
 check("4 sinyal pair", all(x in t for x in
       ["EUR/USD 🔴 SELL", "GBP/USD 🔴 SELL", "USD/JPY 🟢 BUY", "XAU/USD 🔴 SELL"]))
-check("peringatan volatil + paper + bukan jaminan profit",
-      "volatil, spread melebar" in t and "Sinyal paper" in t and "bukan jaminan profit" in t)
+check("peringatan volatil + signal real-time + bukan jaminan profit",
+      "volatil, spread melebar" in t and "Signal Real-time" in t and "bukan jaminan profit" in t)
 check("tidak ada klaim TP/SL", "TP:" not in t and "SL:" not in t)
 
 # --- 7. Dry-run live: ADP nyata (FF XML + FRED) — TANPA kirim ---------------
