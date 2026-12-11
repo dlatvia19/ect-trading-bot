@@ -24,7 +24,7 @@ def _plan(verdict, entry=3833.6):
 def _state_with(sym="XAU/USD", verdict="LONG", entry=3833.6, age_hours=1):
     alerted = datetime.now(timezone.utc) - timedelta(hours=age_hours)
     return {"forex": {sym: {
-        "key": f"{verdict}@{entry}", "verdict": verdict, "entry": entry,
+        "key": verdict, "verdict": verdict, "entry": entry,
         "alerted_at": alerted.isoformat(),
     }}, "sniper": {}}
 

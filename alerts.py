@@ -5,8 +5,9 @@ Telegram 2026-12-02: bot tidak lagi menjawab /analisa dkk — analisa hanya
 di website, Telegram hanya push alert ke member aktif yang berlangganan.
 
 - Scan forex TA engine v2 (4 pair) + sniper HalfTrend M30 (XAU/USD, EUR/USD).
-- Alert HANYA bila setup BARU (verdict/direction atau entry berubah dari
-  alert terakhir) atau alert terakhir sudah >6 jam — tidak ada spam tiap scan.
+- Alert HANYA bila verdict berubah dari alert terakhir, atau alert
+  terakhir sudah >6 jam (cooldown) — entry yang bergeser saja TIDAK
+  memicu alert baru (dedup kunci verdict saja, P0 anti-spam).
 - Alert "sinyal gugur" SEKALI bila pair yang ter-alert LONG/SHORT berubah
   WAIT atau berbalik arah (state dibersihkan sesudahnya); state basi
   >12 jam dibersihkan diam-diam tanpa alert.
@@ -556,7 +557,7 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
         _push_gugur_history(sym, last.get("verdict"), last.get("entry"), flipped_to=plan.verdict)
         print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> "
               f"flip {plan.verdict} -> {targets_count} chat", flush=True)
-    key = f"{plan.verdict}@{plan.entry}"
+    key = plan.verdict  # dedup verdict saja + cooldown 6 jam (_is_new)
     if not _is_new(last, key, now_iso):
         return
     send_all(_forex_alert_text(sym, plan.verdict, ta, plan))
@@ -645,7 +646,7 @@ def scan_and_alert(send_text, members):
         sig = panel.get("signal")
         if not sig:
             continue
-        key = f"{sig['direction']}@{sig['entry']}@{sig.get('time_utc', '')}"
+        key = sig["direction"]  # dedup arah saja + cooldown 6 jam
         if not _is_new(state["sniper"].get(sym), key, now_iso):
             continue
         _send_all(_sniper_alert_text(panel))
