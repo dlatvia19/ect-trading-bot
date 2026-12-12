@@ -231,13 +231,17 @@ def _trend_efficiency(df: pd.DataFrame, window: int = 100) -> float:
 
 
 # ------------------------------------------------------------------- panel
-def build_sniper_panel(symbol: str) -> dict:
-    """Panel sniper lengkap untuk 1 pair forex (M30, closed bars only)."""
+def build_sniper_panel(symbol: str, now: datetime | None = None) -> dict:
+    """Panel sniper lengkap untuk 1 pair forex (M30, closed bars only).
+
+    Sinyal hanya ditampilkan bila data segar, flip masih dalam masa
+    berlaku 4 jam (8 bar M30), dan harga belum melewati SL/TP1.
+    Sinyal tua/selesai tidak boleh tampil sebagai setup aktif."""
     symbol = symbol.upper()
     df = fetch_m30(symbol)
     if df is None or len(df) < WARMUP + 20:
         raise RuntimeError(f"Gagal ambil data M30 {symbol} dari Yahoo Finance")
-    df = drop_forming_bar(df)
+    df = drop_forming_bar(df, now=now)
     if len(df) < WARMUP + 20:
         raise RuntimeError(f"Data M30 {symbol} kurang setelah buang bar berjalan")
     ht = halftrend(df)
@@ -252,10 +256,23 @@ def build_sniper_panel(symbol: str) -> dict:
     eff = _trend_efficiency(ht)
     dec = 2 if symbol in ("USD/JPY", "XAU/USD") else 4
 
+    now_ts = pd.Timestamp(now or datetime.now(timezone.utc))
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    last_ts = pd.Timestamp(last["ts"])
+    if last_ts.tzinfo is None:
+        last_ts = last_ts.tz_localize("UTC")
+    candle_close = last_ts + pd.Timedelta(minutes=30)
+    age_minutes = (now_ts - candle_close).total_seconds() / 60
+    data_status = "LIVE" if -5 <= age_minutes <= 90 else "BASI"
     panel = {
         "symbol": symbol, "timeframe": "M30", "engine": "sniper-halftrend",
         "price": price, "dec": dec, "candles": len(ht),
         "last_bar_time": str(last["ts"]),
+        "candle_close": candle_close.isoformat(),
+        "data_status": data_status,
+        "data_age_minutes": round(age_minutes, 1),
+        "signal_status": "WAIT",
         "trend": trend, "ht_line": ht_line, "atr": atr,
         "trend_efficiency": eff, "spread": None,  # Yahoo tidak memberi spread
         "stats": stats, "signal": None,
@@ -263,16 +280,27 @@ def build_sniper_panel(symbol: str) -> dict:
     if signals:
         s = signals[-1]
         bars_ago = len(ht) - 1 - s["index"]
-        ts = pd.Timestamp(s["time"])
-        if ts.tzinfo is None:
-            ts = ts.tz_localize("UTC")
-        wib = ts.tz_convert(WIB)
-        panel["signal"] = {
-            **s,
-            "bars_ago": bars_ago,
-            "time_wib": wib.strftime("%H:%M WIB, %d %b"),
-            "time_utc": str(s["time"]),
-        }
+        finished = (
+            (s["direction"] == "BUY" and (price <= s["sl"] or price >= s["tp1"]))
+            or (s["direction"] == "SELL" and (price >= s["sl"] or price <= s["tp1"])))
+        if data_status != "LIVE":
+            panel["signal_status"] = "DATA BASI"
+        elif bars_ago > 8:
+            panel["signal_status"] = "BASI"
+        elif finished:
+            panel["signal_status"] = "SELESAI"
+        else:
+            ts = pd.Timestamp(s["time"])
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            wib = ts.tz_convert(WIB)
+            panel["signal_status"] = "AKTIF"
+            panel["signal"] = {
+                **s,
+                "bars_ago": bars_ago,
+                "time_wib": wib.strftime("%H:%M WIB, %d %b"),
+                "time_utc": str(s["time"]),
+            }
     return panel
 
 

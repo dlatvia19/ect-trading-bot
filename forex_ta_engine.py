@@ -20,6 +20,13 @@ Skor /10 — +1 bullish / -1 bearish / 0 netral per komponen:
 Verdict: LONG kalau skor >= 7, SHORT kalau <= -7, selain itu WAIT.
 Veto: kalau bias H1 berlawanan arah, verdict jadi WAIT walau skor
 lolos — jangan lawan trend besar.
+Gerbang kualitas (anti sinyal asal bunyi): hanya candle yang SUDAH
+TUTUP; data basi (candle tutup terakhir terlalu tua, mis. akhir pekan)
+= WAIT; bias H1 wajib searah; ADX >= 20; RSI/Stochastic tidak jenuh;
+harga tidak overextended dari EMA21 (>1,2 ATR); ruang ke
+support/resistance cukup untuk target; pola candle berlawanan memveto;
+di luar sesi London/New York ambang skor naik ke 8. Skor bukan
+probabilitas menang dan bukan jaminan profit.
 
 TP/SL (sama seperti forex_signal.py — untung tipis, jangan tamak):
   Majors TP 10 pips / SL 7 pips; XAU TP $3 / SL $2; SL dilebarkan
@@ -29,7 +36,7 @@ Volume TIDAK dipakai — data Yahoo FX tidak bermakna.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -41,6 +48,48 @@ from ta import _atr, _ema, _macd, _rsi, _swing_levels
 SCORE_MAX = 10
 LONG_MIN = 7
 SHORT_MIN = -7
+TF_MINUTES = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "60m": 60, "1d": 1440}
+
+
+def _utc_ts(value) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def closed_candles(df: pd.DataFrame, timeframe: str,
+                   now: datetime | None = None) -> pd.DataFrame:
+    """Hanya candle yang intervalnya sudah selesai (anti-repaint).
+
+    Candle berjalan tidak pernah ikut skor: verdict tidak boleh berubah
+    hanya karena candle yang sama belum tutup."""
+    if df is None or df.empty:
+        return df
+    now_ts = _utc_ts(now or datetime.now(timezone.utc))
+    minutes = TF_MINUTES.get(timeframe, 15)
+    out = df.copy()
+    out["ts"] = pd.to_datetime(out["ts"], utc=True)
+    out = out[out["ts"] + pd.Timedelta(minutes=minutes) <= now_ts]
+    return out.reset_index(drop=True)
+
+
+def data_freshness(df: pd.DataFrame, timeframe: str,
+                   now: datetime | None = None) -> dict:
+    """Kesegaran candle tutup terakhir. Basi bila umur tutupnya melewati
+    max(45 menit, 3x timeframe): scan 15 menit + toleransi delay feed,
+    tapi data Jumat tidak boleh jadi sinyal Sabtu/Minggu."""
+    now_ts = _utc_ts(now or datetime.now(timezone.utc))
+    minutes = TF_MINUTES.get(timeframe, 15)
+    if df is None or df.empty:
+        return {"status": "BASI", "age_minutes": None, "candle_close": None,
+                "max_age_minutes": max(45, minutes * 3)}
+    close_ts = _utc_ts(df.iloc[-1]["ts"]) + pd.Timedelta(minutes=minutes)
+    age = (now_ts - close_ts).total_seconds() / 60
+    max_age = max(45, minutes * 3)
+    # Timestamp masa depan = data tidak masuk akal, jangan diklaim live.
+    status = "LIVE" if -5 <= age <= max_age else "BASI"
+    return {"status": status, "age_minutes": round(age, 1),
+            "candle_close": close_ts.isoformat(),
+            "max_age_minutes": max_age}
 
 
 # ---------------------------------------------------------------- indikator
@@ -83,16 +132,22 @@ def _ichimoku(df: pd.DataFrame):
     return tenkan, kijun, senkou_a, senkou_b, cloud_top, cloud_bottom
 
 
-def _daily_pivots(ticker: str) -> dict | None:
+def _daily_pivots(ticker: str, now: datetime | None = None) -> dict | None:
     """Pivot klasik (P, R1, S1, R2, S2) dari candle harian terakhir
-    yang sudah lengkap. None kalau data tidak cukup."""
+    yang sudah lengkap. None kalau data tidak cukup / terlalu tua."""
     try:
         df = _fetch_yahoo(ticker, range_="5d", interval="1d")
     except Exception:
         return None
     if df is None or len(df) < 2:
         return None
-    prev = df.iloc[-2]  # hari terakhir yang lengkap
+    df = closed_candles(df, "1d", now)
+    if df is None or len(df) < 1:
+        return None
+    prev = df.iloc[-1]  # hari terakhir yang benar-benar sudah tutup
+    now_ts = _utc_ts(now or datetime.now(timezone.utc))
+    if now_ts - _utc_ts(prev["ts"]) > pd.Timedelta(days=4):
+        return None
     p = (float(prev["high"]) + float(prev["low"]) + float(prev["close"])) / 3
     return {
         "p": p,
@@ -190,11 +245,15 @@ class ForexPlanV2:
     reasons: list
 
 
-def _h1_bias(symbol: str) -> tuple[int, str, dict]:
-    """Bias H1 dari EMA stack. Return (poin, alasan, nilai EMA)."""
+def _h1_bias(symbol: str, now: datetime | None = None) -> tuple[int, str, dict]:
+    """Bias H1 dari EMA stack candle tutup. Return (poin, alasan, EMA)."""
     df = fetch_forex_ohlcv(symbol, "1h", limit=100)
+    df = closed_candles(df, "1h", now) if df is not None else None
     if df is None or len(df) < 60:
         return 0, "Bias H1: data tidak cukup", {}
+    fresh = data_freshness(df, "1h", now)
+    if fresh["status"] != "LIVE":
+        return 0, "Bias H1: data basi, tidak dipakai", {"freshness": fresh}
     close = df["close"]
     e9, e21, e50 = float(_ema(close, 9).iloc[-1]), float(_ema(close, 21).iloc[-1]), float(_ema(close, 50).iloc[-1])
     if e9 > e21 > e50:
@@ -204,16 +263,22 @@ def _h1_bias(symbol: str) -> tuple[int, str, dict]:
     return 0, "Bias H1: EMA campur (no trend)", {"ema9": e9, "ema21": e21, "ema50": e50}
 
 
-def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
-    """Analisa TA engine v2 untuk 1 pair forex. Raise kalau data gagal."""
+def analyse_forex_v2(symbol: str, timeframe: str = "15m",
+                     now: datetime | None = None) -> dict:
+    """Analisa TA engine v2 untuk 1 pair forex. Raise kalau data gagal.
+
+    Skor hanya dari candle tutup. Data basi tetap dihitung untuk
+    ditampilkan sebagai konteks, tapi verdict dipaksa WAIT."""
     symbol = symbol.upper()
     if symbol not in YAHOO_SYMBOL:
         raise ValueError(f"Pair forex tidak dikenal: {symbol}")
     df = fetch_forex_ohlcv(symbol, timeframe)
     if df is None:
         raise RuntimeError(f"Gagal ambil data {symbol} {timeframe} dari Yahoo Finance")
-    if len(df) < 60:
-        raise ValueError(f"Data kurang: {len(df)} candle untuk {symbol} {timeframe}")
+    df = closed_candles(df, timeframe, now)
+    if df is None or len(df) < 60:
+        raise ValueError(f"Data candle tutup kurang untuk {symbol} {timeframe}")
+    freshness = data_freshness(df, timeframe, now)
 
     close = df["close"]
     df["ema9"] = _ema(close, 9)
@@ -241,15 +306,21 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
     adx = float(last["adx"])
     plus_di, minus_di = float(last["plus_di"]), float(last["minus_di"])
     fib = _fib_levels(df)
-    pivots = _daily_pivots(YAHOO_SYMBOL[symbol])
+    pivots = _daily_pivots(YAHOO_SYMBOL[symbol], now)
     pattern = _candle_pattern(df)
     session = _session()
     try:
         dxy = get_dxy()
+        # DXY basi (akhir pekan/delay) tidak boleh ikut skor.
+        if dxy and dxy.get("timestamp"):
+            dxy_age = ((_utc_ts(now or datetime.now(timezone.utc))
+                        - _utc_ts(dxy["timestamp"])).total_seconds() / 60)
+            if dxy_age > 60 or dxy_age < -5:
+                dxy = None
     except Exception:
         dxy = None
 
-    h1_pts, h1_reason, h1_ema = _h1_bias(symbol)
+    h1_pts, h1_reason, h1_ema = _h1_bias(symbol, now)
 
     # --- skor /10 ---
     pts, reasons = 0, []
@@ -276,11 +347,13 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
         add(0, f"RSI {rsi:.0f}: overbought, jangan kejar")
     else:
         add(0, f"RSI {rsi:.0f}: oversold, tunggu konfirmasi")
-    # 4. MACD
+    # 4. MACD (nol = netral, bukan bearish)
     if float(last["macd_hist"]) > 0:
         add(1, "MACD hist > 0: bullish")
-    else:
+    elif float(last["macd_hist"]) < 0:
         add(-1, "MACD hist < 0: bearish")
+    else:
+        add(0, "MACD hist = 0: netral")
     # 5. Stochastic
     if stoch_k > stoch_d and stoch_k < 80:
         add(1, f"Stoch %K {stoch_k:.0f} > %D {stoch_d:.0f}: naik")
@@ -328,12 +401,45 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
     add(dxy_pts, dxy_reason)
 
     score = int(pts)
-    if score >= LONG_MIN and h1_pts >= 0:
-        verdict = "LONG"
-    elif score <= SHORT_MIN and h1_pts <= 0:
-        verdict = "SHORT"
-    else:
-        verdict = "WAIT"
+    # Gerbang kualitas: skor tinggi saja tidak cukup. Komponen skor
+    # banyak yang berkorelasi (EMA/Ichimoku/BB/pivot sama-sama membaca
+    # arah), jadi setup wajib lolos cek independen di bawah.
+    threshold = LONG_MIN if session["active"] else LONG_MIN + 1
+    candidate = "LONG" if score >= threshold else (
+        "SHORT" if score <= -threshold else "WAIT")
+    blocked: list[str] = []
+    if freshness["status"] != "LIVE":
+        blocked.append(
+            f"DATA BASI: candle tutup terakhir {freshness['age_minutes']} menit lalu "
+            f"(batas {freshness['max_age_minutes']} menit) — bukan sinyal live")
+    if candidate == "LONG" and h1_pts != 1:
+        blocked.append("Bias H1 belum searah naik")
+    if candidate == "SHORT" and h1_pts != -1:
+        blocked.append("Bias H1 belum searah turun")
+    if candidate != "WAIT" and adx < 20:
+        blocked.append(f"ADX {adx:.0f} < 20: tren terlalu lemah/sideways")
+    # Jenuh = RSI dan Stochastic sama-sama ekstrem. Satu indikator saja
+    # bisa lama jenuh di tren kuat dan tidak cukup untuk memveto.
+    if candidate == "LONG" and rsi > 70 and stoch_k >= 80:
+        blocked.append("Momentum jenuh beli (RSI+Stochastic) — jangan kejar harga")
+    if candidate == "SHORT" and rsi < 30 and stoch_k <= 20:
+        blocked.append("Momentum jenuh jual (RSI+Stochastic) — jangan kejar harga")
+    if candidate != "WAIT" and atr > 0 and abs(price - float(last["ema21"])) > 1.2 * atr:
+        blocked.append("Harga overextended >1,2 ATR dari EMA21 — tunggu pullback")
+    if candidate == "LONG" and pattern in ("bearish_engulfing", "bearish_pin"):
+        blocked.append("Pola candle tutup berlawanan arah LONG")
+    if candidate == "SHORT" and pattern in ("bullish_engulfing", "bullish_pin"):
+        blocked.append("Pola candle tutup berlawanan arah SHORT")
+    # Ruang target: TP tidak boleh langsung menabrak swing terdekat.
+    tp_dist, _sl_dist = _tp_sl_distances(symbol, atr)
+    tp_room_needed = tp_dist * (1.0 if symbol == "XAU/USD" else PIP[symbol]) * 0.5
+    if candidate == "LONG" and res - price < tp_room_needed:
+        blocked.append("Resistance terdekat terlalu dekat — ruang TP sempit")
+    if candidate == "SHORT" and price - sup < tp_room_needed:
+        blocked.append("Support terdekat terlalu dekat — ruang TP sempit")
+    if candidate == "WAIT" and abs(score) >= LONG_MIN and not session["active"]:
+        blocked.append(f"Sesi {session['name']} sepi: ambang skor naik ke {threshold}")
+    verdict = candidate if candidate != "WAIT" and not blocked else "WAIT"
     veto = ""
     if score >= LONG_MIN and h1_pts < 0:
         veto = "VETO: skor LONG tapi bias H1 turun — jangan lawan trend besar."
@@ -341,6 +447,8 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
         veto = "VETO: skor SHORT tapi bias H1 naik — jangan lawan trend besar."
     if veto:
         reasons.append(veto)
+    for b in blocked:
+        reasons.append(f"WAIT: {b}.")
 
     if pattern != "none":
         reasons.append(f"Pola candle: {pattern.replace('_', ' ')}")
@@ -366,6 +474,11 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m") -> dict:
         "resistance": res, "support": sup,
         "score": score, "score_max": SCORE_MAX,
         "verdict": verdict, "veto": veto, "reasons": reasons,
+        "data_status": freshness["status"],
+        "data_age_minutes": freshness["age_minutes"],
+        "candle_close": freshness["candle_close"],
+        "blocked_reasons": blocked,
+        "score_threshold": threshold,
     }
 
 
@@ -406,6 +519,8 @@ def format_forex_v2(ta: dict, plan: ForexPlanV2) -> str:
         f"💱 *{ta['symbol']}* ({ta['timeframe']}) — {ta['price']:,.{dec}f}  [TA Engine v2]",
         f"Bias H1: {'🔼 naik' if ta['h1_bias'] > 0 else ('🔽 turun' if ta['h1_bias'] < 0 else '➖ netral')} | "
         f"Sesi: {ta['session']['name']}",
+        f"Data: {ta.get('data_status', 'BASI')} · candle tutup {ta.get('candle_close') or '—'} "
+        f"({ta.get('data_age_minutes')} menit lalu)",
         f"EMA9 {ta['ema9']:,.{dec}f} / EMA21 {ta['ema21']:,.{dec}f} / EMA50 {ta['ema50']:,.{dec}f}",
         f"RSI 14: {ta['rsi14']} | MACD hist: {ta['macd_hist']} | ATR: {ta['atr14']:.{dec}f}",
         f"Stoch %K {ta['stoch_k']} / %D {ta['stoch_d']} | ADX {ta['adx']} (+DI {ta['plus_di']} / -DI {ta['minus_di']})",
@@ -419,7 +534,7 @@ def format_forex_v2(ta: dict, plan: ForexPlanV2) -> str:
     if dxy:
         lines.append(f"DXY: {dxy['value']:.2f} ({dxy['chg_pct']:+.2f}%)")
     lines += [
-        f"Score TA: *{ta['score']}/{ta['score_max']}* (LONG ≥7, SHORT ≤-7)",
+        f"Score TA: *{ta['score']}/{ta['score_max']}* (ambang ±{ta.get('score_threshold', 7)} + gerbang kualitas; skor bukan probabilitas menang)",
         "",
         f"Verdict: *{emoji}*",
     ]

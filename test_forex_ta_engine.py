@@ -25,15 +25,17 @@ def make_df(start: float, drift: float, n: int = 120, seed: int = 7,
     open_ = np.concatenate([[start], close[:-1]])
     high = np.maximum(open_, close) + rng.uniform(0, vol / 2, n)
     low = np.minimum(open_, close) - rng.uniform(0, vol / 2, n)
-    ts = pd.date_range("2026-11-23", periods=n, freq="15min", tz="UTC")
+    end = pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(minutes=15)
+    ts = pd.date_range(end=end, periods=n, freq="15min", tz="UTC")
     return pd.DataFrame({"ts": ts, "open": open_, "high": high,
                          "low": low, "close": close, "volume": 0.0})
 
 
 def patch_env(h1_pts: int = 1, pivots_p: float = 1.10, dxy_chg: float = -0.10):
     """Mock semua sumber live: H1 bias, pivot, DXY, OHLCV (per-test)."""
-    eng._h1_bias = lambda symbol: (h1_pts, "mock", {})
-    eng._daily_pivots = lambda ticker: {
+    eng._h1_bias = lambda symbol, now=None: (h1_pts, "mock", {})
+    eng._session = lambda: {"name": "London", "active": True}
+    eng._daily_pivots = lambda ticker, now=None: {
         "p": pivots_p, "r1": pivots_p + 0.001, "s1": pivots_p - 0.001,
         "r2": pivots_p + 0.002, "s2": pivots_p - 0.002}
     eng.get_dxy = lambda: {"value": 103.0, "chg_pct": dxy_chg}
@@ -90,9 +92,9 @@ def main():
     test_patterns()
     test_session()
     # 1. Uptrend kuat + bias H1 naik + DXY turun -> LONG
-    run_case("uptrend+H1 naik", make_df(1.10, 0.00012, seed=7), h1=1, expect="LONG")
+    run_case("uptrend+H1 naik", make_df(1.10, 0.00004, seed=13), h1=1, expect="LONG")
     # 2. Downtrend kuat + bias H1 turun + DXY naik -> SHORT
-    run_case("downtrend+H1 turun", make_df(1.10, -0.00012, seed=8), h1=-1,
+    run_case("downtrend+H1 turun", make_df(1.10, -0.00004, seed=8), h1=-1,
              expect="SHORT", dxy_chg=0.10)
     # 3. Sideways (drift 0) -> WAIT
     run_case("sideways", make_df(1.10, 0.0, seed=9), h1=0, expect="WAIT")
@@ -117,7 +119,7 @@ def main():
     assert ta["verdict"] == "WAIT" and ta["veto"], "veto tidak jalan"
     # 5. Plan LONG punya RR >= 1.5 dan TP/SL wajar
     patch_env(h1_pts=1)
-    eng.fetch_forex_ohlcv = lambda symbol, timeframe="15m", limit=100: make_df(1.10, 0.00012, seed=7)
+    eng.fetch_forex_ohlcv = lambda symbol, timeframe="15m", limit=100: make_df(1.10, 0.00004, seed=13)
     ta = eng.analyse_forex_v2("EUR/USD")
     plan = eng.build_forex_plan_v2(ta)
     assert plan.verdict == "LONG" and plan.rr >= 1.5, f"RR {plan.rr} < 1.5"
@@ -130,6 +132,22 @@ def main():
     plan = eng.build_forex_plan_v2(ta)
     assert plan.tp_dist >= 3.0 and plan.sl_dist >= 2.0, "TP/SL XAU di bawah lantai"
     print(f"[PASS] plan XAU: TP +${plan.tp_dist} SL -${plan.sl_dist}")
+    # 7. Data basi (akhir pekan) tidak boleh jadi sinyal walau skor kuat
+    patch_env(h1_pts=1)
+    stale = make_df(1.10, 0.00004, seed=13)
+    stale["ts"] = stale["ts"] - pd.Timedelta(days=2)
+    eng.fetch_forex_ohlcv = lambda symbol, timeframe="15m", limit=100: stale
+    ta = eng.analyse_forex_v2("EUR/USD")
+    assert ta["verdict"] == "WAIT" and ta["data_status"] == "BASI", ta
+    print("[PASS] data basi -> WAIT, bukan sinyal live")
+    # 8. Candle berjalan dibuang (anti-repaint)
+    fresh = make_df(1.10, 0.00004, seed=13)
+    forming = fresh.iloc[[-1]].copy()
+    forming["ts"] = pd.Timestamp.now(tz="UTC").floor("15min")
+    eng.fetch_forex_ohlcv = lambda symbol, timeframe="15m", limit=100: pd.concat([fresh, forming], ignore_index=True)
+    ta = eng.analyse_forex_v2("EUR/USD")
+    assert ta["candles"] == len(fresh), (ta["candles"], len(fresh))
+    print("[PASS] candle berjalan tidak ikut skor")
     print("\nSEMUA TEST LULUS")
 
 

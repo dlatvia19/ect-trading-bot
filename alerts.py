@@ -407,8 +407,10 @@ def _forex_alert_text(sym, verdict, ta, plan):
         f"\nTP: {plan.tp} (+{plan.tp_dist} {unit})"
         f"\nSL: {plan.sl} (-{plan.sl_dist} {unit})"
         f"\nRR: 1:{plan.rr}"
-        "\n\n⚠️ Alasan: Sinyal rapuh — skor di ambang batas, bisa berubah "
-        "dalam hitungan menit. Jangan kejar harga; analisa lengkap di "
+        f"\nData: {ta.get('data_status', 'BASI')} · candle tutup {ta.get('candle_close') or '—'}"
+        "\nBerlaku maks 4 jam sejak alert; sesudah itu BASI, jangan dikejar."
+        "\n\n⚠️ Skor bukan probabilitas menang dan bukan jaminan profit. "
+        "Sinyal bisa berubah/gugur. Jangan kejar harga; analisa lengkap di "
         f"website: {SITE_URL}/engine"
     )
 
@@ -426,7 +428,9 @@ def _sniper_alert_text(panel):
         f"TP1: {_fmt(sig['tp1'], dec)} (+1R)\n"
         f"TP2: {_fmt(sig['tp2'], dec)} (+2R)\n"
         f"TP3: {_fmt(sig['tp3'], dec)} (+3R)\n"
+        "\nBerlaku maks 4 jam sejak flip; sesudah itu BASI."
         "\n⚠️ Sinyal dari bar yang sudah tutup; harga bisa sudah bergerak. "
+        "Bukan jaminan profit. "
         "Jangan kejar harga; detail lengkap di website: "
         f"{SITE_URL}/sniper"
     )
@@ -522,7 +526,7 @@ def _push_gugur_history(sym, prev_verdict, prev_entry, flipped_to=None):
     })
 
 
-def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count):
+def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count, news_blackout=False):
     """Satu hasil scan forex: alert sinyal baru / gugur / flip.
 
     Perilaku alert sinyal baru sama persis seperti sebelumnya (hanya bila
@@ -531,6 +535,10 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
     supaya tidak berulang tiap scan. plan None (analisa gagal) tidak
     pernah menyatakan sinyal gugur — data gagal bukan sinyal mati."""
     if not plan:
+        return
+    # Data basi / blackout berita bukan bukti setup gugur dan bukan
+    # sinyal baru: diam, state lama dibiarkan sampai data segar bicara.
+    if (ta or {}).get("data_status") != "LIVE" or news_blackout:
         return
     last = state["forex"].get(sym)
     transition = forex_transition(last, plan.verdict)
@@ -573,7 +581,7 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
         "tp": plan.tp,
         "sl": plan.sl,
         "rr": f"1:{plan.rr}",
-        "note": "Sinyal rapuh — skor di ambang batas, bisa berubah dalam hitungan menit. Jangan kejar harga.",
+        "note": "Dari candle tutup yang segar + gerbang kualitas. Skor bukan probabilitas menang, bukan jaminan profit. Berlaku maks 4 jam; jangan kejar harga.",
     })
 
 
@@ -584,9 +592,18 @@ def scan_and_alert(send_text, members):
     # Jalan PERTAMA dan terlepas dari ada/tidaknya subscriber: yang
     # dilindungi EA dari spike berita (FOMC/CPI/dll), bukan penerima
     # alert. Best-effort, tidak pernah crash loop.
+    news_blackout = False
     try:
         import fundamental_alert
         fundamental_alert.check_news_blackout(push_news_lock)
+        # Alert entry baru juga ditahan selama blackout event USD besar:
+        # spike berita bukan setup teknikal yang bisa dipercaya.
+        events = fundamental_alert.fetch_ff_calendar()
+        now_wib = datetime.now(timezone.utc) + timedelta(hours=7)
+        news_blackout = bool(fundamental_alert.blackout_due(
+            events, now_wib.replace(tzinfo=fundamental_alert.WIB)))
+        if news_blackout:
+            print("[alerts] blackout berita: alert entry baru ditahan", flush=True)
     except Exception:
         traceback.print_exc()
 
@@ -632,7 +649,8 @@ def scan_and_alert(send_text, members):
         fx_results = list(ex.map(_one_fx, pairs))
     for sym, ta, plan in fx_results:
         _process_forex_result(state, sym, ta, plan, now_iso,
-                              _send_all, len(targets))
+                              _send_all, len(targets),
+                              news_blackout=news_blackout)
 
     # --- Sniper (XAU/USD + EUR/USD) ---
     for sym in SNIPER_ALERT_SYMBOLS:
@@ -644,9 +662,13 @@ def scan_and_alert(send_text, members):
         if sym in SNIPER_SNAPSHOT_SYMBOLS:
             push_sniper_snapshot(panel)
         sig = panel.get("signal")
-        if not sig:
+        if not sig or news_blackout:
             continue
-        key = sig["direction"]  # dedup arah saja + cooldown 6 jam
+        # Hanya flip segar yang di-alert; setup lama tidak dikirim ulang
+        # seolah baru (mis. setelah state hilang / bot restart).
+        if panel.get("data_status") != "LIVE" or sig.get("bars_ago", 99) > 2:
+            continue
+        key = f"{sig['direction']}|{sig.get('time_utc')}"  # dedup per setup
         if not _is_new(state["sniper"].get(sym), key, now_iso):
             continue
         _send_all(_sniper_alert_text(panel))
@@ -664,7 +686,7 @@ def scan_and_alert(send_text, members):
             "tp3": sig["tp3"],
             "sl": sig["sl"],
             "rr": "1:1",
-            "note": "Sinyal dari bar yang sudah tutup; harga bisa sudah bergerak. Jangan kejar harga.",
+            "note": "Sinyal dari bar tutup yang segar. Berlaku maks 4 jam sejak flip; bukan jaminan profit. Jangan kejar harga.",
         })
 
     save_alert_state(state)

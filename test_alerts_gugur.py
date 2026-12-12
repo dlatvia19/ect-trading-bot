@@ -39,7 +39,7 @@ class GugurTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _run(self, state, sym, verdict, entry=3833.6, price=3794.4):
-        ta = {"score": 1, "price": price}
+        ta = {"score": 1, "price": price, "data_status": "LIVE", "candle_close": self.now_iso}
         alerts._process_forex_result(state, sym, ta, _plan(verdict, entry),
                                      self.now_iso, self.sent.append, 1)
 
@@ -100,6 +100,14 @@ class GugurTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertIn("ALERT FOREX", self.sent[0])
         self.assertEqual(state["forex"]["XAU/USD"]["verdict"], "LONG")
+
+    def test_stale_data_never_declares_gugur_or_new_alert(self):
+        state = _state_with()
+        ta = {"score": 8, "price": 3794.4, "data_status": "BASI"}
+        alerts._process_forex_result(state, "XAU/USD", ta, _plan("WAIT"),
+                                     self.now_iso, self.sent.append, 1)
+        self.assertEqual(self.sent, [])
+        self.assertIn("XAU/USD", state["forex"])
 
     def test_transition_age_boundary(self):
         now = datetime.now(timezone.utc)

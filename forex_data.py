@@ -98,4 +98,5 @@ def get_dxy() -> dict | None:
         return None
     last = float(df.iloc[-1]["close"])
     prev = float(df.iloc[-21]["close"])
-    return {"value": last, "chg_pct": round((last - prev) / prev * 100, 2)}
+    return {"value": last, "chg_pct": round((last - prev) / prev * 100, 2),
+            "timestamp": str(df.iloc[-1]["ts"])}
