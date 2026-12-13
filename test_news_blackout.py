@@ -215,7 +215,7 @@ class PushNewsLockTest(unittest.TestCase):
             ok = alerts.push_news_lock(until)
         self.assertTrue(ok)
         self.assertEqual(captured["url"],
-                         "https://ect-terminal.vercel.app/api/ea/news-lock")
+                         "https://ect-terminal.netlify.app/api/ea/news-lock")
         self.assertEqual(captured["auth"], "Bearer test-token")
         self.assertEqual(captured["body"], {"until": until.isoformat()})
 
