@@ -11,6 +11,8 @@ Kenapa ada fallback & pre-seed market:
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
+
 import ccxt
 import numpy as np
 import pandas as pd
@@ -72,16 +74,38 @@ def _fetch_ohlcv_rest(symbol: str, timeframe: str, limit: int = 200) -> pd.DataF
     raise RuntimeError(f"Gagal ambil OHLCV {symbol} {timeframe} dari semua endpoint Binance")
 
 
+TF_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+              "1h": 60, "2h": 120, "4h": 240, "1d": 1440}
+
+
+def closed_candles(df: pd.DataFrame, timeframe: str,
+                   now: datetime | None = None) -> pd.DataFrame:
+    """Hanya candle tutup — candle berjalan tidak boleh ikut skor
+    (anti-repaint: verdict tidak berubah di tengah candle yang sama)."""
+    if df is None or df.empty:
+        return df
+    now_ts = pd.Timestamp(now or datetime.now(timezone.utc))
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    out = df.copy()
+    out["ts"] = pd.to_datetime(out["ts"], utc=True)
+    minutes = TF_MINUTES.get(timeframe, 15)
+    out = out[out["ts"] + pd.Timedelta(minutes=minutes) <= now_ts]
+    return out.reset_index(drop=True)
+
+
 def fetch_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 200) -> pd.DataFrame:
-    """Ambil OHLCV via ccxt dulu, fallback REST kalau ccxt gagal."""
+    """Ambil OHLCV via ccxt dulu, fallback REST kalau ccxt gagal.
+    Hasil selalu candle yang sudah tutup saja."""
     try:
         ex = make_exchange()
         raw = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
         df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
         df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-        return df.astype({"open": float, "high": float, "low": float, "close": float, "volume": float})
+        df = df.astype({"open": float, "high": float, "low": float, "close": float, "volume": float})
     except Exception:
-        return _fetch_ohlcv_rest(symbol, timeframe, limit)
+        df = _fetch_ohlcv_rest(symbol, timeframe, limit)
+    return closed_candles(df, timeframe)
 
 
 def _ema(s: pd.Series, n: int) -> pd.Series:

@@ -61,13 +61,16 @@ def drop_forming_bar(df: pd.DataFrame, now: datetime | None = None) -> pd.DataFr
     """
     if df is None or df.empty:
         return df
-    now = now or datetime.now(timezone.utc)
-    last_ts = pd.Timestamp(df.iloc[-1]["ts"])
-    if last_ts.tzinfo is None:
-        last_ts = last_ts.tz_localize("UTC")
-    if last_ts + pd.Timedelta(minutes=30) > now:
-        return df.iloc[:-1].reset_index(drop=True)
-    return df.reset_index(drop=True)
+    now_ts = pd.Timestamp(now or datetime.now(timezone.utc))
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    out = df.copy()
+    out["ts"] = pd.to_datetime(out["ts"], utc=True)
+    # Yahoo kadang menambah pseudo-bar quote sesudah bar M30 yang masih
+    # berjalan; membuang bar terakhir saja tidak cukup. Saring SEMUA bar
+    # yang intervalnya belum selesai.
+    out = out[out["ts"] + pd.Timedelta(minutes=30) <= now_ts]
+    return out.reset_index(drop=True)
 
 
 # -------------------------------------------------------------- HalfTrend
@@ -280,9 +283,16 @@ def build_sniper_panel(symbol: str, now: datetime | None = None) -> dict:
     if signals:
         s = signals[-1]
         bars_ago = len(ht) - 1 - s["index"]
-        finished = (
-            (s["direction"] == "BUY" and (price <= s["sl"] or price >= s["tp1"]))
-            or (s["direction"] == "SELL" and (price >= s["sl"] or price <= s["tp1"])))
+        # Selesai bila TP1/SL pernah tersentuh high/low bar sesudah flip,
+        # bukan hanya close terakhir — harga bisa sudah lewat TP lalu
+        # memantul, sinyal lama tidak boleh tampil AKTIF lagi.
+        after = ht.iloc[s["index"] + 1:]
+        if s["direction"] == "BUY":
+            finished = bool(len(after) and (after["low"].min() <= s["sl"]
+                                            or after["high"].max() >= s["tp1"]))
+        else:
+            finished = bool(len(after) and (after["high"].max() >= s["sl"]
+                                            or after["low"].min() <= s["tp1"]))
         if data_status != "LIVE":
             panel["signal_status"] = "DATA BASI"
         elif bars_ago > 8:
