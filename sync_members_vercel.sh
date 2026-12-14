@@ -35,8 +35,13 @@ if [ "$CURL_RC" -ne 0 ]; then
   exit 1
 fi
 if [ "$HTTP" != "200" ]; then
+  # Catat cuplikan body error (maks 300 char, satu baris) supaya penyebab
+  # bisa dibedakan: env SYNC_TOKEN hilang vs error database di server.
+  # Body non-200 endpoint ini hanya pesan error, bukan data member;
+  # token tidak pernah ikut tertulis.
+  SNIPPET="$(head -c 300 "$TMP" 2>/dev/null | tr '\r\n\t' '   ' | sed 's/  */ /g')"
   rm -f "$TMP"
-  log "FAIL http=$HTTP"
+  log "FAIL http=$HTTP body=${SNIPPET:-<kosong>}"
   exit 1
 fi
 if ! python3 - "$TMP" <<'PYEOF'
