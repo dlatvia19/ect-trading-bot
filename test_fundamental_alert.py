@@ -289,9 +289,9 @@ finally:
 
 # --- 12. Bug 2: fallback cache kalender ------------------------------------
 print("[12] fallback cache kalender FF (monkeypatch)")
-import urllib.request as _urlreq, urllib.error as _urlerr
+import requests as _requests
 _tmpd2 = _tf.mkdtemp(prefix="fund_cache_")
-_orig_urlopen = _urlreq.urlopen
+_orig_get = _requests.get
 _orig_cache, _orig_meta = fa.FF_CACHE_FILE, fa.FF_CACHE_META_FILE
 _orig_sleep = fa.time.sleep
 try:
@@ -303,15 +303,15 @@ try:
                 '<impact>Low</impact><forecast>80K</forecast><previous>86K</previous>'
                 '</event></weeklyevents>')
 
-    def _boom(req, timeout=None):
-        raise _urlerr.URLError("timed out")
+    def _boom(url, headers=None, timeout=None):
+        raise _requests.ConnectionError("timed out")
 
     # (a) fetch gagal total + cache segar -> pakai cache
     with open(fa.FF_CACHE_FILE, "w") as f:
         f.write(mini_xml)
     fa._save_json_atomic(fa.FF_CACHE_META_FILE,
                          {"fetched_at": datetime.now(timezone.utc).isoformat()})
-    _urlreq.urlopen = _boom
+    _requests.get = _boom
     fa.time.sleep = lambda s: None
     try:
         evs = fa.fetch_ff_calendar()
@@ -336,15 +336,11 @@ try:
     # (c) fetch sukses -> cache ditulis
     class _Resp:
         def __init__(self, data):
-            self._d = data
-        def read(self):
-            return self._d
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
+            self.content = data
+        def raise_for_status(self):
+            return None
 
-    _urlreq.urlopen = lambda req, timeout=None: _Resp(mini_xml.encode())
+    _requests.get = lambda url, headers=None, timeout=None: _Resp(mini_xml.encode())
     os.remove(fa.FF_CACHE_FILE)
     os.remove(fa.FF_CACHE_META_FILE)
     evs = fa.fetch_ff_calendar()
@@ -353,7 +349,7 @@ try:
           os.path.exists(fa.FF_CACHE_FILE)
           and open(fa.FF_CACHE_FILE, "rb").read().decode() == mini_xml)
 finally:
-    _urlreq.urlopen = _orig_urlopen
+    _requests.get = _orig_get
     fa.FF_CACHE_FILE, fa.FF_CACHE_META_FILE = _orig_cache, _orig_meta
     import shutil as _sh2
     _sh2.rmtree(_tmpd2, ignore_errors=True)

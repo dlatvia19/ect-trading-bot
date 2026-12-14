@@ -289,10 +289,15 @@ def fetch_ff_calendar(url: str = FF_XML_URL) -> list:
     last_exc = None
     for attempt in range(1, FF_FETCH_RETRIES + 1):
         try:
-            req = urllib.request.Request(url,
-                                         headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=FF_FETCH_TIMEOUT) as r:
-                data = r.read()
+            # requests lebih tahan chunked/proxy daripada urllib di VM ini
+            # (IncompleteRead berulang 2026-12-14, curl/requests berhasil).
+            import requests
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                             timeout=FF_FETCH_TIMEOUT)
+            r.raise_for_status()
+            data = r.content
+            if not data:
+                raise RuntimeError("kalender kosong")
             break
         except Exception as e:  # noqa: BLE001
             last_exc = e
