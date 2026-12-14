@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 BASE = os.path.expanduser("~/workspace/trading-bot")
 STATE_FILE = os.path.join(BASE, "shock_state.json")
 WIB = timezone(timedelta(hours=7))
-SITE_URL = "https://ect-terminal.netlify.app"
+SITE_URL = "https://enigmacircletrade.web.id"
 
 CRYPTO_SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT"]
 XAU_SYMBOL = "XAU/USD"
