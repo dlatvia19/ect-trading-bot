@@ -1,0 +1,29 @@
+# SATU-SATUNYA sumber parameter strategi VIP SCALPING E.C.T
+# (VIP_SIGNAL_QUANT_MASTER_SPEC Bagian 5.2). Ubah angka di sini saja.
+weights:
+  bias: 15
+  sweep_crt: 20
+  ote_ob_fvg: 15
+  snr: 10
+  orderflow: 15
+  kill_zone: 10
+  spread_vol: 5
+  rr: 5
+  news_clear: 5
+modes:
+  scalping:
+    label: "VIP SCALP"
+    signal_min: 85
+    watch_min: 75
+    rr_min: 1.5
+    risk_pct: 0.5
+    expiry_minutes: 15
+    time_stop_minutes: 20
+    max_per_session: 3
+    max_per_day: 6
+    bias_tfs: "H1/H4"
+correlation_groups:
+  - ["EUR/USD", "GBP/USD"]
+  - ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"]
+pipeline_stages: ["SCAN", "SETUP", "WAIT", "ENTRY", "MANAGE", "EXIT"]
+stale_candle_max_minutes: 20

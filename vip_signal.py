@@ -119,6 +119,12 @@ def _assess(symbol: str, direction: int, df_m5, df_m15, df_h1, df_h4,
     if is_crypto and sc.funding_settlement_near(now):
         blocks.append("Dekat funding settlement — hindari ±5 menit")
 
+    ks = sc.kill_switch_active()
+    if ks["active"]:
+        blocks.append(ks["reason"])
+    stale = sc.candle_stale(df_m5, now)
+    if stale["stale"]:
+        blocks.append(f"Data basi: candle M5 terakhir umur {stale['age_minutes']} menit — NO TRADE")
     records = sc.journal_read()
     cb = sc.circuit_breaker(records, now)
     if cb["blocked"]:
@@ -186,6 +192,7 @@ def _assess(symbol: str, direction: int, df_m5, df_m15, df_h1, df_h4,
         if not check["ok"]:
             result["classification"] = "NO_TRADE"
             result["blocks"] = blocks + [f"Validasi gagal: {e}" for e in check["errors"]]
+    result["pipeline_stage"] = sc.pipeline_stage(classification, blocks)
     result["sig_id"] = hashlib.sha1(
         f"{symbol}|{direction_str}|{now.date()}|{score}".encode()).hexdigest()[:10]
     return result
@@ -285,6 +292,7 @@ def assess_and_journal(symbol: str, direction: int, is_crypto: bool,
         "blocks": result.get("blocks", []),
         "need_data": result.get("need_data", []),
         "sig_id": result.get("sig_id"),
+        "pipeline_stage": result.get("pipeline_stage"),
         "signal_json": result.get("signal_json"),
         "entry_zone": result.get("entry_zone"),
         "stop_loss": result.get("stop_loss"),

@@ -12,6 +12,7 @@ Mode swing dibatalkan user, tidak diimplementasikan. Prinsip jujur:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -24,20 +25,14 @@ WIB = ZoneInfo("Asia/Jakarta")
 LONDON = ZoneInfo("Europe/London")
 NEW_YORK = ZoneInfo("America/New_York")
 
-# Bobot komponen (total 100) — persis prompt scalping.
-WEIGHTS = {
-    "bias": 15,        # searah bias HTF
-    "sweep_crt": 20,   # sweep liquidity / CRT valid
-    "ote_ob_fvg": 15,  # entry di OTE + OB/FVG
-    "snr": 10,         # level SNR kuat
-    "orderflow": 15,   # konfirmasi orderflow
-    "kill_zone": 10,   # sesi likuiditas aktif
-    "spread_vol": 5,   # spread normal & volatilitas sehat
-    "rr": 5,           # RR minimum tercapai
-    "news_clear": 5,   # tidak ada news high-impact dekat
+# Parameter strategi: SATU sumber di config/strategy.yaml (master spec
+# Bagian 5.2). Fallback di bawah hanya bila file hilang/rusak.
+_DEFAULT_WEIGHTS = {
+    "bias": 15, "sweep_crt": 20, "ote_ob_fvg": 15, "snr": 10,
+    "orderflow": 15, "kill_zone": 10, "spread_vol": 5, "rr": 5,
+    "news_clear": 5,
 }
-
-MODES = {
+_DEFAULT_MODES = {
     "scalping": {
         "label": "VIP SCALP", "signal_min": 85, "watch_min": 75,
         "rr_min": 1.5, "risk_pct": 0.5, "expiry_minutes": 15,
@@ -45,12 +40,84 @@ MODES = {
         "bias_tfs": "H1/H4",
     },
 }
-
-# Grup korelasi: signal searah bersamaan dalam 1 grup = risiko dipotong.
-CORRELATION_GROUPS = [
+_DEFAULT_CORRELATION = [
     {"EUR/USD", "GBP/USD"},
     {"BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"},
 ]
+PIPELINE_STAGES = ["SCAN", "SETUP", "WAIT", "ENTRY", "MANAGE", "EXIT"]
+STALE_CANDLE_MAX_MINUTES = 20
+
+
+def _load_strategy_config() -> dict:
+    path = os.path.join(BASE, "config", "strategy.yaml")
+    try:
+        import yaml
+        with open(path) as f:
+            cfg = yaml.safe_load(f) or {}
+        weights = {k: float(v) for k, v in cfg["weights"].items()}
+        assert abs(sum(weights.values()) - 100) < 0.01
+        modes = cfg["modes"]
+        corr = [set(g) for g in cfg.get("correlation_groups", [])]
+        return {"weights": weights, "modes": modes,
+                "correlation": corr or _DEFAULT_CORRELATION,
+                "pipeline": cfg.get("pipeline_stages") or PIPELINE_STAGES,
+                "stale_max": int(cfg.get("stale_candle_max_minutes", 20))}
+    except Exception:
+        return {"weights": _DEFAULT_WEIGHTS, "modes": _DEFAULT_MODES,
+                "correlation": _DEFAULT_CORRELATION,
+                "pipeline": PIPELINE_STAGES, "stale_max": 20}
+
+
+_CFG = _load_strategy_config()
+WEIGHTS = _CFG["weights"]
+MODES = _CFG["modes"]
+CORRELATION_GROUPS = _CFG["correlation"]
+PIPELINE_STAGES = _CFG["pipeline"]
+STALE_CANDLE_MAX_MINUTES = _CFG["stale_max"]
+KILL_SWITCH_FILE = os.path.join(BASE, "signal_kill_switch.json")
+
+
+def kill_switch_active() -> dict:
+    """Kill switch signal: file {"active": true, "reason": "..."}.
+    Aktif = semua penilaian NO_TRADE (fail-safe, master spec Bagian 1)."""
+    try:
+        with open(KILL_SWITCH_FILE) as f:
+            data = json.load(f)
+        return {"active": bool(data.get("active")),
+                "reason": str(data.get("reason") or "Kill switch signal aktif")}
+    except Exception:
+        return {"active": False, "reason": ""}
+
+
+def pipeline_stage(classification: str, blocks: list | None = None,
+                   outcome: str | None = None) -> str:
+    """Pipeline SCAN > SETUP > WAIT > ENTRY > MANAGE > EXIT."""
+    if outcome in ("win", "loss"):
+        return "EXIT"
+    if classification == "SIGNAL":
+        return "ENTRY"
+    if classification == "WATCHLIST":
+        return "WAIT"
+    if classification == "NEED_DATA":
+        return "SCAN"
+    return "SETUP" if blocks else "SCAN"
+
+
+def candle_stale(df, now: datetime | None = None,
+                 max_minutes: int | None = None) -> dict:
+    """Fail-safe data basi: candle tutup terakhir terlalu tua."""
+    now = now or datetime.now(timezone.utc)
+    limit = max_minutes or STALE_CANDLE_MAX_MINUTES
+    try:
+        ts = df.iloc[-1]["ts"]
+        import pandas as pd
+        ts = pd.Timestamp(ts)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        age = (now - ts.to_pydatetime()).total_seconds() / 60
+        return {"stale": age > limit + 5, "age_minutes": round(age, 1)}
+    except Exception:
+        return {"stale": False, "age_minutes": None}
 
 
 # ------------------------------------------------------------------ sesi
@@ -317,15 +384,46 @@ def late_entry(price_now: float, entry: float, sl: float, direction: str) -> boo
 
 # ------------------------------------------------------------------ jurnal
 def journal_append(record: dict, path: str = JOURNAL_FILE) -> dict:
-    """Jurnal signal termasuk NO_TRADE (JSONL append-only)."""
+    """Jurnal immutable append-only + hash-chain (master spec Bagian 1):
+    tiap record mengikat hash record sebelumnya, edit diam-diam ketahuan."""
     rec = dict(record)
     rec.setdefault("ts", datetime.now(timezone.utc).isoformat())
+    prev_hash = ""
+    try:
+        with open(path) as f:
+            lines = [x for x in f.readlines() if x.strip()]
+        if lines:
+            prev_hash = json.loads(lines[-1]).get("record_hash", "")
+    except Exception:
+        pass
+    rec["prev_hash"] = prev_hash
+    payload = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+    rec["record_hash"] = hashlib.sha256(
+        (prev_hash + payload).encode()).hexdigest()
     try:
         with open(path, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
     return rec
+
+
+def journal_verify_chain(path: str = JOURNAL_FILE) -> dict:
+    """Verifikasi hash-chain jurnal; record lama tanpa hash dilewati."""
+    prev, checked, broken = "", 0, []
+    for i, rec in enumerate(journal_read(path, limit=100000)):
+        if "record_hash" not in rec:
+            continue
+        body = {k: v for k, v in rec.items() if k != "record_hash"}
+        expect = hashlib.sha256(
+            (rec.get("prev_hash", "") +
+             json.dumps(body, ensure_ascii=False, sort_keys=True)).encode()
+        ).hexdigest()
+        checked += 1
+        if expect != rec["record_hash"] or rec.get("prev_hash", "") != prev:
+            broken.append(i)
+        prev = rec["record_hash"]
+    return {"ok": not broken, "checked": checked, "broken_at": broken}
 
 
 def journal_read(path: str = JOURNAL_FILE, limit: int = 500) -> list:

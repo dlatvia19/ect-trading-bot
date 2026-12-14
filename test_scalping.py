@@ -97,3 +97,19 @@ with tempfile.TemporaryDirectory() as td:
     check("circuit breaker 3 loss", sc.circuit_breaker(losses)["blocked"])
 
 print(f"\n{PASS} pass, 0 fail")
+
+# --- master spec: config tunggal, pipeline, hash-chain, kill switch ---
+assert sum(sc.WEIGHTS.values()) == 100
+assert sc.PIPELINE_STAGES == ["SCAN", "SETUP", "WAIT", "ENTRY", "MANAGE", "EXIT"]
+assert sc.pipeline_stage("SIGNAL") == "ENTRY"
+assert sc.pipeline_stage("WATCHLIST") == "WAIT"
+assert sc.pipeline_stage("NEED_DATA") == "SCAN"
+assert sc.pipeline_stage("NO_TRADE", ["x"]) == "SETUP"
+assert sc.pipeline_stage("SIGNAL", outcome="win") == "EXIT"
+import tempfile, os as _os
+_tmp = _os.path.join(tempfile.mkdtemp(), "j.jsonl")
+sc.journal_append({"symbol": "XAU/USD", "classification": "NO_TRADE"}, _tmp)
+sc.journal_append({"symbol": "BTC/USDT", "classification": "SIGNAL"}, _tmp)
+_v = sc.journal_verify_chain(_tmp)
+assert _v["ok"] and _v["checked"] == 2, _v
+print("master-spec tests OK")
