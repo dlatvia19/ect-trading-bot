@@ -59,19 +59,31 @@ def _fetch_yahoo(ticker: str, range_: str = "5d", interval: str = "15m") -> pd.D
                       "close": float, "volume": float})
 
 
-def fetch_forex_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 100) -> pd.DataFrame:
-    """Candle 15m untuk 1 pair forex. timeframe selain 15m dipetakan ke
-    interval Yahoo terdekat (5m/15m/1h). Return None kalau gagal."""
+_TF_RANGE = {
+    "1m": ("1m", "1d"), "5m": ("5m", "5d"), "15m": ("15m", "5d"),
+    "30m": ("30m", "1mo"), "1h": ("60m", "1mo"), "4h": ("60m", "3mo"),
+    "1d": ("1d", "1y"), "1wk": ("1wk", "5y"),
+}
+
+
+def fetch_forex_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 100,
+                      min_bars: int = 60) -> pd.DataFrame:
+    """Candle forex Yahoo. 4h di-resample dari 60m (Yahoo tidak punya
+    interval 4h). Return None kalau gagal / bar kurang dari min_bars."""
     symbol = symbol.upper()
     ticker = YAHOO_SYMBOL.get(symbol)
     if not ticker:
         raise ValueError(f"Pair forex tidak dikenal: {symbol}")
-    interval = {"5m": "5m", "15m": "15m", "1h": "60m", "1d": "1d"}.get(timeframe, "15m")
+    interval, range_ = _TF_RANGE.get(timeframe, ("15m", "5d"))
     try:
-        df = _fetch_yahoo(ticker, range_="5d", interval=interval)
+        df = _fetch_yahoo(ticker, range_=range_, interval=interval)
     except Exception:
         return None
-    if len(df) < 60:
+    if timeframe == "4h" and df is not None and not df.empty:
+        df = df.set_index("ts").resample("4h").agg(
+            {"open": "first", "high": "max", "low": "min",
+             "close": "last", "volume": "sum"}).dropna().reset_index()
+    if df is None or len(df) < min_bars:
         return None
     return df.tail(limit).reset_index(drop=True)
 

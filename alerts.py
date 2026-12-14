@@ -568,7 +568,25 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
     key = plan.verdict  # dedup verdict saja + cooldown 6 jam (_is_new)
     if not _is_new(last, key, now_iso):
         return
-    send_all(_forex_alert_text(sym, plan.verdict, ta, plan))
+    # Gerbang VIP SCALPING: hanya skor >=85 (A+) yang jadi alert entry.
+    # Di bawah itu WATCHLIST/NO_TRADE dijurnal, tidak di-push ke member.
+    try:
+        import vip_signal
+        vip = vip_signal.assess_and_journal(
+            sym, 1 if plan.verdict == "LONG" else -1, is_crypto=False,
+            news_clear=not news_blackout)
+    except Exception:
+        traceback.print_exc()
+        return
+    if vip.get("classification") != "SIGNAL" or not vip.get("signal_json"):
+        print(f"[alerts] forex {sym} {plan.verdict} skor scalping "
+              f"{vip.get('score')}/100 -> {vip.get('classification')}, tanpa alert entry",
+              flush=True)
+        return
+    import scalping as _sc
+    dec = 2 if sym in ("USD/JPY", "XAU/USD") else 4
+    send_all(_sc.format_vip_text(vip["signal_json"], dec=dec),
+             buttons=_sc.inline_buttons(vip["sig_id"]))
     state["forex"][sym] = {"key": key, "verdict": plan.verdict,
                            "entry": plan.entry, "alerted_at": now_iso}
     print(f"[alerts] forex {sym} {plan.verdict} @{plan.entry} -> {targets_count} chat", flush=True)
@@ -620,10 +638,10 @@ def scan_and_alert(send_text, members):
         push_autopilot_status()
         return
 
-    def _send_all(text):
+    def _send_all(text, buttons=None):
         for chat_id in targets:
             try:
-                send_text(chat_id, text)
+                send_text(chat_id, text, buttons=buttons)
             except Exception:
                 traceback.print_exc()
 
@@ -651,6 +669,38 @@ def scan_and_alert(send_text, members):
         _process_forex_result(state, sym, ta, plan, now_iso,
                               _send_all, len(targets),
                               news_blackout=news_blackout)
+
+    # --- Crypto VIP SCALPING (BTC/ETH; korelasi grup dicek di mesin) ---
+    try:
+        import scalping as _sc
+        import vip_signal
+        from ta import analyse as _cx_analyse
+        for sym in ("BTC/USDT", "ETH/USDT"):
+            try:
+                cx = _cx_analyse(sym, "15m")
+                if cx["verdict"] not in ("LONG", "SHORT"):
+                    continue
+                vip = vip_signal.assess_and_journal(
+                    sym, 1 if cx["verdict"] == "LONG" else -1,
+                    is_crypto=True, news_clear=not news_blackout)
+                if vip.get("classification") != "SIGNAL" or not vip.get("signal_json"):
+                    print(f"[alerts] crypto {sym} skor scalping {vip.get('score')}/100 "
+                          f"-> {vip.get('classification')}, tanpa alert entry", flush=True)
+                    continue
+                key = f"{vip['direction']}|{vip['sig_id']}"
+                if not _is_new(state.get("crypto", {}).get(sym), key, now_iso):
+                    continue
+                _send_all(_sc.format_vip_text(vip["signal_json"], dec=2),
+                          buttons=_sc.inline_buttons(vip["sig_id"]))
+                state.setdefault("crypto", {})[sym] = {
+                    "key": key, "verdict": cx["verdict"],
+                    "entry": vip["price"], "alerted_at": now_iso}
+                print(f"[alerts] crypto {sym} VIP SCALP {vip['direction']} "
+                      f"skor {vip['score']}/100 -> {len(targets)} chat", flush=True)
+            except Exception:
+                traceback.print_exc()
+    except Exception:
+        traceback.print_exc()
 
     # --- Sniper (XAU/USD + EUR/USD) ---
     for sym in SNIPER_ALERT_SYMBOLS:

@@ -12,6 +12,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 import alerts
+import scalping as sc
+import vip_signal
+
+
+def _fake_vip(symbol, direction, is_crypto=False, news_clear=None, now=None):
+    d = "BUY" if direction > 0 else "SELL"
+    sig = sc.build_signal_json("scalping", symbol, d, 90, [3799, 3801],
+                               3790 if d == "BUY" else 3810,
+                               [3810, 3815, 3820] if d == "BUY" else [3790, 3785, 3780],
+                               2.0, 0.5, {"lot": 0.01}, ["mock"], "mock",
+                               "mock", "mock", "mock", "trending", "London",
+                               "NEED DATA", ["spread_vol"])
+    return {"classification": "SIGNAL", "score": 90, "signal_json": sig,
+            "sig_id": "test123", "direction": d, "price": 3800}
 
 
 def _plan(verdict, entry=3833.6):
@@ -37,11 +51,14 @@ class GugurTest(unittest.TestCase):
                                     return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        vp = mock.patch.object(vip_signal, "assess_and_journal", _fake_vip)
+        vp.start()
+        self.addCleanup(vp.stop)
 
     def _run(self, state, sym, verdict, entry=3833.6, price=3794.4):
         ta = {"score": 1, "price": price, "data_status": "LIVE", "candle_close": self.now_iso}
         alerts._process_forex_result(state, sym, ta, _plan(verdict, entry),
-                                     self.now_iso, self.sent.append, 1)
+                                     self.now_iso, lambda t, buttons=None: self.sent.append(t), 1)
 
     def test_long_to_wait_sends_one_gugur_and_clears_state(self):
         state = _state_with()
@@ -76,7 +93,7 @@ class GugurTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertIn("SINYAL GUGUR", self.sent[0])
         self.assertIn("berbalik arah jadi SELL", self.sent[0])
-        self.assertIn("ALERT FOREX", self.sent[1])
+        self.assertIn("VIP SCALP", self.sent[1])
         self.assertIn("SELL", self.sent[1])
         self.assertEqual(state["forex"]["XAU/USD"]["verdict"], "SHORT")
 
@@ -90,7 +107,7 @@ class GugurTest(unittest.TestCase):
     def test_plan_none_never_declares_gugur(self):
         state = _state_with()
         alerts._process_forex_result(state, "XAU/USD", None, None,
-                                     self.now_iso, self.sent.append, 1)
+                                     self.now_iso, lambda t, buttons=None: self.sent.append(t), 1)
         self.assertEqual(self.sent, [])
         self.assertIn("XAU/USD", state["forex"])
 
@@ -98,14 +115,14 @@ class GugurTest(unittest.TestCase):
         state = {"forex": {}, "sniper": {}}
         self._run(state, "XAU/USD", "LONG", price=3833.6)
         self.assertEqual(len(self.sent), 1)
-        self.assertIn("ALERT FOREX", self.sent[0])
+        self.assertIn("VIP SCALP", self.sent[0])
         self.assertEqual(state["forex"]["XAU/USD"]["verdict"], "LONG")
 
     def test_stale_data_never_declares_gugur_or_new_alert(self):
         state = _state_with()
         ta = {"score": 8, "price": 3794.4, "data_status": "BASI"}
         alerts._process_forex_result(state, "XAU/USD", ta, _plan("WAIT"),
-                                     self.now_iso, self.sent.append, 1)
+                                     self.now_iso, lambda t, buttons=None: self.sent.append(t), 1)
         self.assertEqual(self.sent, [])
         self.assertIn("XAU/USD", state["forex"])
 
