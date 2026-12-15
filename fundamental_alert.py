@@ -191,7 +191,7 @@ def _norm_title(title) -> str:
 BLACKOUT_TITLES = {_norm_title(t)
                    for t in list(EVENT_MAP) + list(BLACKOUT_EXTRA_TITLES)}
 
-SITE_URL = "https://enigmacircletrade.web.id"
+SITE_URL = "https://www.enigmacircletrade.web.id"
 
 _no_key_logged = False
 

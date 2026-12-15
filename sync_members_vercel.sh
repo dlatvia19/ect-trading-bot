@@ -11,7 +11,7 @@ set -u
 
 BASE="$HOME/workspace/trading-bot"
 ENV_FILE="$HOME/workspace/ect-vercel/.env.production.local"
-URL="https://enigmacircletrade.web.id/api/sync/members"
+URL="https://www.enigmacircletrade.web.id/api/sync/members"
 OUT="$BASE/members.json"
 LOG="$BASE/sync_members_vercel.log"
 TS="$(date '+%Y-%m-%d %H:%M:%S %Z')"

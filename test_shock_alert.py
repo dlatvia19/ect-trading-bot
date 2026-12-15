@@ -161,7 +161,7 @@ check("BUKAN sinyal entry + BUKAN jaminan profit",
       "BUKAN sinyal entry" in t and "BUKAN jaminan profit" in t)
 check("tidak memicu trade", "tidak memicu trade" in t)
 check("tidak ada TP/SL", "TP:" not in t and "SL:" not in t)
-check("link riwayat", "https://enigmacircletrade.web.id/alerts" in t)
+check("link riwayat", "https://www.enigmacircletrade.web.id/alerts" in t)
 
 r2 = sa.evaluate_moves("ETH/USDT", moves(1600.0, -4.5, -6.0), None, [])
 check("tanpa TA -> 'TA: belum tersedia'",
