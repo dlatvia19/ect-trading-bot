@@ -5,9 +5,8 @@ Alur prompt: bias H4/H1 + premium/discount -> kill zone -> SNR/liquidity
 filter keamanan -> format VIP + JSON ketat + jurnal (termasuk NO_TRADE).
 
 Kejujuran data:
-- Forex Yahoo: tidak ada spread & tick volume FX sering 0 -> komponen
-  spread/orderflow NEED DATA (skor dikurangi), bukan dikarang.
-  XAU (futures) volume asli -> orderflow parsial dari volume+rejection.
+- Forex spot (feed yang sama dengan website): tick volume ada, spread
+  bid/ask asli tersedia via fetch_quote.
 - Crypto Binance Vision: CVD dari taker-buy volume klines asli.
   Funding/OI dari fapi bila terbaca; gagal = NEED DATA parsial.
 """
@@ -205,23 +204,30 @@ def assess_forex_scalping(symbol: str, direction: int,
     df_m5 = fx_closed(fetch_forex_ohlcv(symbol, "5m", limit=200), "5m", now)
     df_m15 = fx_closed(fetch_forex_ohlcv(symbol, "15m", limit=200), "15m", now)
     df_h1 = fx_closed(fetch_forex_ohlcv(symbol, "1h", limit=200), "1h", now)
-    df_h4 = fx_closed(fetch_forex_ohlcv(symbol, "4h", limit=200, min_bars=30), "1h", now)
+    df_h4 = fx_closed(fetch_forex_ohlcv(symbol, "4h", limit=200, min_bars=30), "4h", now)
     if df_m5 is None or len(df_m5) < 60 or df_m15 is None or df_h1 is None:
         return {"symbol": symbol, "classification": "NEED_DATA",
                 "score": 0, "blocks": ["NEED DATA: candle M5/M15/H1 tidak cukup"],
                 "need_data": ["ohlcv"]}
-    # Orderflow forex: tick volume Yahoo FX tidak bermakna. XAU futures
-    # volume asli -> parsial. Spread tidak tersedia -> NEED DATA.
+    # Orderflow forex: tick volume spot (bobot rendah, bukan volume asli).
+    # Spread bid/ask asli dari quote feed yang sama dengan website.
     vol = df_m5["volume"].tail(20)
     if float(vol.sum()) > 0:
         spike = float(vol.iloc[-1]) > float(vol.mean()) * 1.5
         of_frac, of_note = (0.5 if spike else 0.25), \
-            "Volume futures " + ("spike saat candle tutup terakhir" if spike else "normal") + " (bobot rendah)"
+            "Tick volume " + ("spike saat candle tutup terakhir" if spike else "normal") + " (bobot rendah)"
     else:
         of_frac, of_note = None, "NEED DATA: tick volume forex tidak tersedia di feed"
+    from forex_data import fetch_quote
+    q = fetch_quote(symbol)
+    atr_m5 = float(_atr(df_m5, 14).iloc[-1]) if len(df_m5) >= 15 else 0.0
+    if q and atr_m5 > 0:
+        spread_frac = 1.0 if q["spread"] <= 0.15 * atr_m5 else 0.0
+        spread_note = f"Spread live {q['spread']:.5g} vs ATR M5 {atr_m5:.5g}"
+    else:
+        spread_frac, spread_note = None, "NEED DATA: spread live tidak terbaca"
     return _assess(symbol, direction, df_m5, df_m15, df_h1, df_h4,
-                   of_frac, of_note, None,
-                   "NEED DATA: spread live tidak tersedia di feed — cek spread broker sebelum entry",
+                   of_frac, of_note, spread_frac, spread_note,
                    news_clear, False, now)
 
 

@@ -6,11 +6,10 @@ Replika panel di screenshot user, tapi dengan angka yang BENAR:
   entry, SL di bawah; SELL -> sebaliknya.
 - Sinyal HANYA dari bar yang sudah tutup (closed bars) — tidak repaint.
   Bar yang sedang berjalan tidak pernah dipakai.
-- Spread: Yahoo Finance tidak memberi spread, jadi tampil "—", bukan angka
-  karangan.
+- Spread: bid/ask spot asli dari feed yang sama dengan website.
 
-Data: Yahoo Finance via forex_data._fetch_yahoo (sumber yang sama dengan
-forex_ta_engine). XAU/USD memakai GC=F seperti engine forex.
+Data: feed quote spot via forex_data (sumber yang sama dengan website
+Chart/Analisis dan forex_ta_engine). XAU/USD = spot, bukan futures.
 Timeframe: M30, HalfTrend amplitude 2, ATR period 100.
 Sinyal HANYA informasional (paper/manual) — bot TIDAK auto-trading.
 """
@@ -23,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-from forex_data import YAHOO_SYMBOL, _fetch_yahoo
+from forex_data import fetch_forex_ohlcv, fetch_quote
 
 BASE = os.path.expanduser("~/workspace/trading-bot")
 LOG_PATH = os.path.join(BASE, "sniper_signals.json")
@@ -37,18 +36,11 @@ WIB = timezone(timedelta(hours=7))
 
 # ------------------------------------------------------------------ data
 def fetch_m30(symbol: str) -> pd.DataFrame | None:
-    """Candle M30 dari Yahoo (1 bulan, fallback 5 hari). None kalau gagal."""
-    symbol = symbol.upper()
-    ticker = YAHOO_SYMBOL.get(symbol)
-    if not ticker:
-        raise ValueError(f"Pair forex tidak dikenal: {symbol}")
-    for range_ in ("1mo", "5d"):
-        try:
-            df = _fetch_yahoo(ticker, range_=range_, interval="30m")
-        except Exception:
-            continue
-        if df is not None and len(df) >= WARMUP + 20:
-            return df.reset_index(drop=True)
+    """Candle M30 spot (feed yang sama dengan website). None kalau gagal."""
+    df = fetch_forex_ohlcv(symbol.upper(), "30m", limit=500,
+                           min_bars=WARMUP + 20)
+    if df is not None and len(df) >= WARMUP + 20:
+        return df.reset_index(drop=True)
     return None
 
 
@@ -66,8 +58,8 @@ def drop_forming_bar(df: pd.DataFrame, now: datetime | None = None) -> pd.DataFr
         now_ts = now_ts.tz_localize("UTC")
     out = df.copy()
     out["ts"] = pd.to_datetime(out["ts"], utc=True)
-    # Yahoo kadang menambah pseudo-bar quote sesudah bar M30 yang masih
-    # berjalan; membuang bar terakhir saja tidak cukup. Saring SEMUA bar
+    # Feed menambah bar berjalan di ujung; membuang bar terakhir saja
+    # tidak cukup. Saring SEMUA bar
     # yang intervalnya belum selesai.
     out = out[out["ts"] + pd.Timedelta(minutes=30) <= now_ts]
     return out.reset_index(drop=True)
@@ -243,7 +235,7 @@ def build_sniper_panel(symbol: str, now: datetime | None = None) -> dict:
     symbol = symbol.upper()
     df = fetch_m30(symbol)
     if df is None or len(df) < WARMUP + 20:
-        raise RuntimeError(f"Gagal ambil data M30 {symbol} dari Yahoo Finance")
+        raise RuntimeError(f"Gagal ambil data M30 {symbol} dari feed spot")
     df = drop_forming_bar(df, now=now)
     if len(df) < WARMUP + 20:
         raise RuntimeError(f"Data M30 {symbol} kurang setelah buang bar berjalan")
@@ -277,7 +269,8 @@ def build_sniper_panel(symbol: str, now: datetime | None = None) -> dict:
         "data_age_minutes": round(age_minutes, 1),
         "signal_status": "WAIT",
         "trend": trend, "ht_line": ht_line, "atr": atr,
-        "trend_efficiency": eff, "spread": None,  # Yahoo tidak memberi spread
+        "trend_efficiency": eff,
+        "spread": (fetch_quote(symbol) or {}).get("spread"),
         "stats": stats, "signal": None,
     }
     if signals:
@@ -360,7 +353,7 @@ def format_sniper_text(panel: dict) -> str:
         f"Volatility (ATR 100): {_f(panel['atr'], dec)}",
         f"Harga terakhir: {_f(panel['price'], dec)} ({panel['candles']} candle M30, "
         f"bar terakhir tutup {panel['last_bar_time'][:16]} UTC)",
-        "Spread: — (Yahoo tidak memberi spread)",
+        f"Spread: {_f(panel['spread'], dec) if panel.get('spread') is not None else '—'}",
         "",
         "📝 SIGNAL REAL-TIME — informasional saja, bot tidak auto-trading.",
         "⚠️ Sinyal bukan jaminan profit. Statistik di atas dari histori, "

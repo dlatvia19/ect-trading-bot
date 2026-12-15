@@ -5,7 +5,7 @@ Mode swing dibatalkan user, tidak diimplementasikan. Prinsip jujur:
 - Skor 0-100 dari komponen berbobot tetap. >=85 SIGNAL A+,
   75-84 WATCHLIST, <75 NO TRADE.
 - Data yang tidak tersedia TIDAK dikarang: komponennya 0 dan dicatat
-  di need_data (mis. spread forex Yahoo tidak ada -> NEED DATA).
+  di need_data (mis. spread tidak terbaca -> NEED DATA).
 - Hanya candle tutup yang dinilai (pemanggil wajib menyaring).
 - NO TRADE adalah keputusan valid dan ikut dijurnal.
 - Skor bukan probabilitas menang, bukan jaminan profit.

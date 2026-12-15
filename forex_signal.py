@@ -5,7 +5,7 @@ Logika confluence SAMA dengan crypto (ta.py / signal.py):
   LONG kalau EMA stack naik + RSI 45-70 + MACD hist > 0 + harga di atas
   BB tengah + skor >= 3. SHORT kebalikannya. Selain itu WAIT.
 Satu pengecualian yang didokumentasikan: komponen VOLUME tidak dipakai
-(skor -4..+4, bukan -5..+5) karena volume Yahoo untuk FX sering 0 /
+(skor -4..+4, bukan -5..+5) karena tick volume FX bukan volume asli /
 tidak bermakna — memakai volume palsu akan merusak skor.
 
 TP/SL (untung tipis, jangan tamak — RR ~1:1.4):
@@ -71,7 +71,7 @@ def analyse_forex(symbol: str, timeframe: str = "15m") -> dict:
     symbol = symbol.upper()
     df = fetch_forex_ohlcv(symbol, timeframe)
     if df is None:
-        raise RuntimeError(f"Gagal ambil data {symbol} {timeframe} dari Yahoo Finance")
+        raise RuntimeError(f"Gagal ambil data {symbol} {timeframe} dari feed spot")
     if len(df) < 60:
         raise ValueError(f"Data kurang: {len(df)} candle untuk {symbol} {timeframe}")
 
@@ -121,7 +121,7 @@ def analyse_forex(symbol: str, timeframe: str = "15m") -> dict:
         score += 1; reasons.append("Harga di atas BB tengah")
     else:
         score -= 1; reasons.append("Harga di bawah BB tengah")
-    # (Volume sengaja tidak dipakai — data Yahoo FX tidak bermakna.)
+    # (Volume sengaja tidak dipakai — tick volume FX bukan volume asli.)
 
     verdict = "LONG" if score >= 3 else ("SHORT" if score <= -3 else "WAIT")
     return {
@@ -185,7 +185,7 @@ def format_forex_analysis(ta: dict, plan: ForexPlan, dxy: dict | None = None) ->
         f"Trend: EMA9 {ta['ema9']:,.{dec}f} / EMA21 {ta['ema21']:,.{dec}f} / EMA50 {ta['ema50']:,.{dec}f}",
         f"RSI 14: {ta['rsi14']} | MACD hist: {ta['macd_hist']} | ATR: {ta['atr14']:.{dec}f}",
         f"Support: {ta['support']:,.{dec}f} | Resistance: {ta['resistance']:,.{dec}f}",
-        f"Score TA: {ta['score']}/4 (tanpa volume — data FX Yahoo tidak bermakna)",
+        f"Score TA: {ta['score']}/4 (tanpa volume — tick volume FX bukan volume asli)",
     ]
     if dxy:
         lines.append(f"DXY: {dxy['value']:.2f} ({dxy['chg_pct']:+.2f}% vs ~5 jam lalu)")

@@ -12,8 +12,8 @@ guncangan dan APA konteksnya.
 
 Cara kerja:
 - Harga: Binance Vision publik (data-api.binance.vision) untuk 5 pair
-  crypto watchlist; Yahoo Finance (GC=F, via forex_data.py yang sudah
-  ada) untuk XAU/USD. TIDAK ADA fetcher baru yang dikarang.
+  crypto watchlist; feed spot XAU/USD yang sama dengan website
+  (via forex_data.py).
 - Pemicu: gerakan 1 jam >= 4% ATAU gerakan 24 jam >= 8% (dua arah).
   Jendela yang dilaporkan = yang pergerakannya paling besar.
 - Dedup/cooldown: maks 1 alert per simbol per arah per 6 jam, KECUALI
@@ -131,7 +131,7 @@ def fetch_crypto_moves(symbol: str):
 
 
 def fetch_xau_moves():
-    """Gerakan 1 jam + 24 jam XAU/USD dari Yahoo GC=F (proxy emas yang
+    """Gerakan 1 jam + 24 jam XAU/USD spot (feed yang sama dengan website,
     sama dengan forex_data.py). Return dict atau None bila gagal."""
     try:
         from forex_data import fetch_forex_ohlcv

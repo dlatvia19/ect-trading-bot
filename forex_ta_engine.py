@@ -31,7 +31,7 @@ probabilitas menang dan bukan jaminan profit.
 TP/SL (sama seperti forex_signal.py — untung tipis, jangan tamak):
   Majors TP 10 pips / SL 7 pips; XAU TP $3 / SL $2; SL dilebarkan
   ke 1x ATR kalau ATR lebih besar; TP dijaga >= 1.5x SL (RR >= 1.5).
-Volume TIDAK dipakai — data Yahoo FX tidak bermakna.
+Volume TIDAK dipakai — tick volume FX bukan volume asli.
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-from forex_data import YAHOO_SYMBOL, _fetch_yahoo, fetch_forex_ohlcv, get_dxy
+from forex_data import QUOTE_SYMBOL, _fetch_ohlc, fetch_forex_ohlcv, get_dxy
 from forex_signal import PIP, _tp_sl_distances
 from ta import _atr, _ema, _macd, _rsi, _swing_levels
 
@@ -136,7 +136,7 @@ def _daily_pivots(ticker: str, now: datetime | None = None) -> dict | None:
     """Pivot klasik (P, R1, S1, R2, S2) dari candle harian terakhir
     yang sudah lengkap. None kalau data tidak cukup / terlalu tua."""
     try:
-        df = _fetch_yahoo(ticker, range_="5d", interval="1d")
+        df = _fetch_ohlc(ticker, "1d", limit=10)
     except Exception:
         return None
     if df is None or len(df) < 2:
@@ -270,11 +270,11 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m",
     Skor hanya dari candle tutup. Data basi tetap dihitung untuk
     ditampilkan sebagai konteks, tapi verdict dipaksa WAIT."""
     symbol = symbol.upper()
-    if symbol not in YAHOO_SYMBOL:
+    if symbol not in QUOTE_SYMBOL:
         raise ValueError(f"Pair forex tidak dikenal: {symbol}")
     df = fetch_forex_ohlcv(symbol, timeframe)
     if df is None:
-        raise RuntimeError(f"Gagal ambil data {symbol} {timeframe} dari Yahoo Finance")
+        raise RuntimeError(f"Gagal ambil data {symbol} {timeframe} dari feed spot")
     df = closed_candles(df, timeframe, now)
     if df is None or len(df) < 60:
         raise ValueError(f"Data candle tutup kurang untuk {symbol} {timeframe}")
@@ -306,7 +306,7 @@ def analyse_forex_v2(symbol: str, timeframe: str = "15m",
     adx = float(last["adx"])
     plus_di, minus_di = float(last["plus_di"]), float(last["minus_di"])
     fib = _fib_levels(df)
-    pivots = _daily_pivots(YAHOO_SYMBOL[symbol], now)
+    pivots = _daily_pivots(QUOTE_SYMBOL[symbol], now)
     pattern = _candle_pattern(df)
     session = _session()
     try:
