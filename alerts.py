@@ -773,6 +773,14 @@ def scan_and_alert(send_text, members):
             except Exception:
                 traceback.print_exc()
 
+    # --- Skenario News pra-rilis (60/15 menit): alert BUY/SELL + jaring
+    # limit SEBELUM rilis, jalan juga saat blackout (memang untuk itu).
+    try:
+        import fundamental_alert
+        fundamental_alert.check_pre_release_alert(_send_all)
+    except Exception:
+        traceback.print_exc()
+
     # --- Forex (paralel, 4 pair) ---
     try:
         import yaml

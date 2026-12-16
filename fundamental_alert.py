@@ -587,6 +587,7 @@ def load_fund_state():
         return {}
     st.setdefault("alerted", {})
     st.setdefault("blackout", {})
+    st.setdefault("pre_release", {})
     return st
 
 
@@ -595,6 +596,122 @@ def save_fund_state(st):
         _save_json_atomic(STATE_FILE, st)
     except Exception:
         traceback.print_exc()
+
+
+# ---------------------------------------------------------------------------
+# Alert SKENARIO PRA-RILIS (sebelum news): bias BUY/SELL emas dari
+# forecast vs previous + rencana jaring buy/sell limit. Sama jujurnya
+# dengan menu News Entry website: skor 50-58, BUKAN probabilitas
+# statistik/jaminan — arah final ditentukan kejutan actual vs forecast.
+# Tahap 60 & 15 menit, dedup per event+tahap di state["pre_release"].
+# Scan bot tiap 15 menit, jadi tahap adalah jendela, bukan detik persis.
+# ---------------------------------------------------------------------------
+
+def pre_release_scenario(event):
+    """Logika murni: forecast vs previous -> lean emas BUY/SELL/WAIT.
+    Polaritas dari EVENT_MAP (higher_strong); FOMC suku bunga lebih
+    tinggi = USD kuat = emas tertekan (SELL)."""
+    cfg = EVENT_MAP.get(event.get("title")) or {"higher_strong": True}
+    f = parse_number(event.get("forecast"))
+    p = parse_number(event.get("previous"))
+    if f is None or p is None:
+        return {"lean": "WAIT", "score": 50, "diff": None}
+    diff = f - p
+    tol = max(abs(p) * 0.02, 0.05)
+    if abs(diff) <= tol:
+        return {"lean": "WAIT", "score": 50, "diff": diff}
+    usd_strong_expected = (diff > 0) == bool(cfg["higher_strong"])
+    rel = abs(diff) / max(abs(p), tol)
+    return {"lean": "SELL" if usd_strong_expected else "BUY",
+            "score": min(58, round(50 + rel * 32)), "diff": diff}
+
+
+def pre_release_stage(release_wib, now_wib):
+    mins = (release_wib - now_wib).total_seconds() / 60.0
+    if 15 < mins <= 60:
+        return "60"
+    if 0 < mins <= 15:
+        return "15"
+    return None
+
+
+def format_pre_release_text(event, stage, sc):
+    rel = event["release_wib"]
+    lean_emoji = {"BUY": "🟢 BUY", "SELL": "🔴 SELL"}.get(sc["lean"], "⏳ WAIT")
+    lines = [
+        f"📰 SKENARIO NEWS {stage} MENIT LAGI — {event['title']}",
+        f"Rilis {rel.strftime('%d %b %H:%M')} WIB | Forecast: "
+        f"{event.get('forecast') or '-'} | Previous: {event.get('previous') or '-'}",
+        f"Skenario pra-rilis emas (XAU/USD): {lean_emoji} "
+        f"(skor skenario {sc['score']}%, bukan jaminan arah)",
+        "Dasar: forecast vs previous = tekanan ekspektasi pasar, sebagian "
+        "sudah priced-in. Actual di bawah forecast → BUY, di atas → SELL, "
+        "sesuai → WAIT/whipsaw.",
+        "",
+        "🪤 Rencana jaring limit (manual, siapkan 15–5 menit sebelum rilis):",
+        "• BUY LIMIT hanya di support jelas di bawah harga (cek Chart)",
+        "• SELL LIMIT hanya di resistance jelas di atas harga",
+        "• SL wajib di luar invalidasi, risiko maks 1%, lot kecil",
+        "• Hapus order lawan begitu satu sisi terpicu",
+        "• T-30 detik: cek spread — batalkan bila melebar abnormal",
+        "",
+        "⚠️ Spread/slippage/stop-hunt dua arah umum saat rilis. Robot "
+        "blackout entry baru. Bukan jaminan profit. "
+        f"Detail: {SITE_URL}/news-entry",
+    ]
+    return "\n".join(lines)
+
+
+def check_pre_release_alert(send_all, now=None, events=None):
+    """Kirim alert skenario pra-rilis tahap 60/15 menit untuk event USD
+    allowlist blackout (EVENT_MAP + trio FOMC). Dedup per event+tahap,
+    dicatat hanya setelah kirim sukses. Best-effort: tidak pernah raise."""
+    try:
+        if events is None:
+            try:
+                events = fetch_ff_calendar()
+            except Exception as e:  # noqa: BLE001
+                print(f"[news-skenario] kalender FF gagal: {e}", flush=True)
+                return {"skipped": "ff_error"}
+        now_wib = now or datetime.now(WIB)
+        state = load_fund_state()
+        done = state.setdefault("pre_release", {})
+        sent = []
+        for ev in events or []:
+            if ev.get("country") != "USD":
+                continue
+            if _norm_title(ev.get("title")) not in BLACKOUT_TITLES:
+                continue
+            rel = ev.get("release_wib")
+            if rel is None:
+                continue
+            stage = pre_release_stage(rel, now_wib)
+            if stage is None:
+                continue
+            key = f"{ev['title']}@{rel.strftime('%Y-%m-%dT%H:%M')}|{stage}"
+            if key in done:
+                continue
+            sc = pre_release_scenario(ev)
+            try:
+                send_all(format_pre_release_text(ev, stage, sc))
+            except Exception:
+                traceback.print_exc()
+                continue
+            done[key] = {"lean": sc["lean"], "score": sc["score"],
+                         "sent_at": datetime.now(timezone.utc).isoformat()}
+            save_fund_state(state)
+            sent.append(key)
+            print(f"[news-skenario] {ev['title']} tahap {stage} "
+                  f"{sc['lean']} {sc['score']}% -> alert terkirim", flush=True)
+        # Pangkas dedup lama (>7 hari) supaya state tidak membengkak.
+        cutoff = (now_wib - timedelta(days=7)).strftime("%Y-%m-%d")
+        for k in list(done):
+            if "@" in k and k.split("@", 1)[1][:10] < cutoff:
+                del done[k]
+        return {"sent": sent}
+    except Exception:
+        traceback.print_exc()
+        return {"skipped": "error"}
 
 
 # ---------------------------------------------------------------------------

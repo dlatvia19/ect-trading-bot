@@ -354,6 +354,42 @@ finally:
     import shutil as _sh2
     _sh2.rmtree(_tmpd2, ignore_errors=True)
 
+# --- 13. Skenario pra-rilis + jaring limit -------------------------------
+print("[13] skenario pra-rilis (forecast vs previous)")
+_ev = {"title": "Core CPI m/m", "country": "USD", "forecast": "0.2%",
+       "previous": "0.3%",
+       "release_wib": datetime(2026, 12, 16, 20, 30, tzinfo=fa.WIB)}
+_sc = fa.pre_release_scenario(_ev)
+check("forecast<previous inflasi -> BUY emas", _sc["lean"] == "BUY", str(_sc))
+check("skor dibatasi 50-58", 50 <= _sc["score"] <= 58, str(_sc))
+_ev2 = dict(_ev, title="Unemployment Rate", forecast="4.4%", previous="4.2%")
+check("pengangguran naik -> BUY emas (polaritas terbalik)",
+      fa.pre_release_scenario(_ev2)["lean"] == "BUY")
+check("tahap 15 menit", fa.pre_release_stage(
+    _ev["release_wib"], _ev["release_wib"] - timedelta(minutes=10)) == "15")
+check("tahap 60 menit", fa.pre_release_stage(
+    _ev["release_wib"], _ev["release_wib"] - timedelta(minutes=45)) == "60")
+check("sesudah rilis tidak ada tahap", fa.pre_release_stage(
+    _ev["release_wib"], _ev["release_wib"] + timedelta(minutes=1)) is None)
+_txt = fa.format_pre_release_text(_ev, "15", _sc)
+check("teks ada jaring BUY/SELL LIMIT + bukan jaminan",
+      "BUY LIMIT" in _txt and "SELL LIMIT" in _txt and "bukan jaminan" in _txt)
+_sent_pre = []
+_tmpd3 = _tf.mkdtemp(prefix="fund_pre_")
+_orig_state3 = fa.STATE_FILE
+try:
+    fa.STATE_FILE = os.path.join(_tmpd3, "state.json")
+    _now_pre = _ev["release_wib"] - timedelta(minutes=10)
+    _out = fa.check_pre_release_alert(_sent_pre.append, now=_now_pre, events=[_ev])
+    _out2 = fa.check_pre_release_alert(_sent_pre.append, now=_now_pre, events=[_ev])
+    check("alert pra-rilis terkirim sekali (dedup)",
+          len(_sent_pre) == 1 and len(_out["sent"]) == 1 and _out2["sent"] == [],
+          f"{_out} {_out2}")
+finally:
+    fa.STATE_FILE = _orig_state3
+    import shutil as _sh3
+    _sh3.rmtree(_tmpd3, ignore_errors=True)
+
 print()
 print(f"HASIL: {len(PASSED)} lolos, {len(FAILED)} gagal")
 if FAILED:
