@@ -105,19 +105,37 @@ def pipeline_stage(classification: str, blocks: list | None = None,
 
 def candle_stale(df, now: datetime | None = None,
                  max_minutes: int | None = None) -> dict:
-    """Fail-safe data basi: candle tutup terakhir terlalu tua."""
+    """Fail-CLOSED data basi: candle tutup terakhir terlalu tua, berasal
+    dari masa depan, atau timestamp tidak terbaca = STALE (NO TRADE).
+    Dulu exception -> stale=False, sehingga data rusak/future lolos
+    sebagai data segar. Toleransi clock-skew masa depan hanya 1 menit
+    (ts candle = waktu buka; candle tutup terakhir normalnya berumur
+    >= durasi timeframe, jadi ts di masa depan tidak masuk akal)."""
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     limit = max_minutes or STALE_CANDLE_MAX_MINUTES
     try:
+        if df is None or len(df) == 0:
+            return {"stale": True, "age_minutes": None,
+                    "reason": "candle kosong"}
         ts = df.iloc[-1]["ts"]
         import pandas as pd
         ts = pd.Timestamp(ts)
+        if pd.isna(ts):
+            return {"stale": True, "age_minutes": None,
+                    "reason": "timestamp candle kosong"}
         if ts.tzinfo is None:
             ts = ts.tz_localize("UTC")
         age = (now - ts.to_pydatetime()).total_seconds() / 60
-        return {"stale": age > limit + 5, "age_minutes": round(age, 1)}
+        if age < -1:
+            return {"stale": True, "age_minutes": round(age, 1),
+                    "reason": "timestamp candle dari masa depan"}
+        return {"stale": age > limit + 5, "age_minutes": round(age, 1),
+                "reason": "candle terlalu tua" if age > limit + 5 else ""}
     except Exception:
-        return {"stale": False, "age_minutes": None}
+        return {"stale": True, "age_minutes": None,
+                "reason": "timestamp candle tidak terbaca"}
 
 
 # ------------------------------------------------------------------ sesi
@@ -467,22 +485,95 @@ def _same_wib_day(ts_iso, day) -> bool:
         return False
 
 
+def _parse_ts(value) -> datetime | None:
+    """ISO -> datetime aware UTC; None bila tidak terbaca."""
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def signal_expires_at(record: dict) -> datetime | None:
+    """Kedaluwarsa satu record SIGNAL jurnal.
+
+    Prioritas: signal_json.valid_until (ISO, sumber yang sama dengan
+    teks Telegram) -> valid_until_wib (record lama) -> ts jurnal +
+    expiry_minutes mode. None bila tidak ada yang terbaca: record
+    seperti itu TIDAK boleh dihitung aktif selamanya."""
+    sig = record.get("signal_json") or {}
+    exp = _parse_ts(sig.get("valid_until"))
+    if exp:
+        return exp
+    wib = str(sig.get("valid_until_wib") or "").replace(" WIB", "").strip()
+    try:
+        return datetime.strptime(wib, "%Y-%m-%d %H:%M").replace(
+            tzinfo=WIB).astimezone(timezone.utc)
+    except Exception:
+        pass
+    ts = _parse_ts(record.get("ts"))
+    if ts is None:
+        return None
+    mode = record.get("mode") or sig.get("mode") or "scalping"
+    minutes = (MODES.get(mode) or MODES["scalping"]).get("expiry_minutes", 15)
+    return ts + timedelta(minutes=float(minutes))
+
+
+def _is_active_signal(record: dict, now: datetime) -> bool:
+    """SIGNAL yang masih berlaku: belum outcome, belum kedaluwarsa,
+    dan ts-nya tidak dari masa depan (fail-closed untuk ts rusak)."""
+    if record.get("classification") != "SIGNAL" or record.get("outcome"):
+        return False
+    ts = _parse_ts(record.get("ts"))
+    if ts is not None and ts > now + timedelta(minutes=1):
+        return False
+    exp = signal_expires_at(record)
+    return exp is not None and now <= exp
+
+
+def _dedup_signals(records: list) -> list:
+    """Satu SIGNAL yang sama bisa terjurnal ulang (mis. tombol Refresh);
+    hitung sekali per sig_id. Tanpa sig_id: kunci simbol+arah+ts."""
+    seen, out = set(), []
+    for r in records:
+        key = r.get("sig_id") or (r.get("symbol"), r.get("direction"),
+                                   r.get("ts"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
 def signal_counts(records: list, now: datetime | None = None) -> dict:
-    """Jumlah SIGNAL terkirim hari ini (WIB) + sesi berjalan, dan
-    simbol aktif untuk cek korelasi / maks 2 aktif."""
+    """SIGNAL terkirim hari ini (WIB, untuk maks/hari — termasuk yang
+    sudah kedaluwarsa) + yang MASIH AKTIF (belum lewat valid_until,
+    termasuk sinyal semalam yang masih dalam masa berlaku). Dulu
+    'aktif' = semua SIGNAL hari ini tanpa outcome, sehingga 2 sinyal
+    pagi memblokir semua sinyal sampai tengah malam walau masa
+    berlakunya cuma 15 menit."""
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     today = now.astimezone(WIB).date()
-    sent = [r for r in records if r.get("classification") == "SIGNAL"
-            and _same_wib_day(r.get("ts"), today)]
-    active = [r for r in sent if not r.get("outcome")]
+    signals = _dedup_signals(
+        [r for r in records if r.get("classification") == "SIGNAL"])
+    sent = [r for r in signals if _same_wib_day(r.get("ts"), today)]
+    active = [r for r in signals if _is_active_signal(r, now)]
     return {"today": len(sent), "active": len(active),
             "active_symbols": [r.get("symbol") for r in active]}
 
 
-def correlation_conflict(symbol: str, direction: str, records: list) -> bool:
-    """Signal aktif searah pada grup korelasi yang sama."""
-    for r in records:
-        if r.get("classification") != "SIGNAL" or r.get("outcome"):
+def correlation_conflict(symbol: str, direction: str, records: list,
+                         now: datetime | None = None) -> bool:
+    """Signal MASIH AKTIF (belum kedaluwarsa) searah pada grup korelasi
+    yang sama. Dulu tanpa cek waktu sama sekali: SIGNAL kemarin/kedaluwarsa
+    memblokir grupnya selamanya."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    for r in _dedup_signals(records):
+        if not _is_active_signal(r, now):
             continue
         if r.get("direction") != direction or r.get("symbol") == symbol:
             continue
@@ -526,6 +617,11 @@ def build_signal_json(mode: str, symbol: str, direction: str, score: int,
         "trigger_ltf": trigger,
         "invalidation": invalidation,
         "time_stop_minutes": cfg["time_stop_minutes"],
+        # Satu masa berlaku untuk Telegram + history website + jurnal:
+        # valid_until ISO (mesin) dan valid_until_wib (tampilan) dari
+        # instant yang sama.
+        "valid_until": valid_until.astimezone(timezone.utc).isoformat(),
+        "expiry_minutes": cfg["expiry_minutes"],
         "valid_until_wib": valid_until.astimezone(WIB).strftime("%Y-%m-%d %H:%M WIB"),
         "need_data": need_data,
         "disclaimer": "Bukan jaminan profit. Trading berisiko tinggi.",
@@ -587,6 +683,61 @@ def format_vip_text(sig: dict, dec: int = 2) -> str:
         lines.append(f"- Data kurang (skor sudah dikurangi): {', '.join(sig['need_data'])}")
     lines.append(f"- Disclaimer: {sig['disclaimer']}")
     return "\n".join(lines)
+
+
+def history_payload(sig: dict, sig_id: str | None = None) -> dict:
+    """Payload POST /api/alerts (history website) dari signal_json yang
+    SAMA dengan yang diformat ke Telegram — satu sumber level.
+
+    Dulu history forex memakai level plan TA (entry/TP/SL/skor /10,
+    'berlaku 4 jam') sementara Telegram memakai level VIP SCALP
+    (entry zone/SL/TP1-3/skor /100, berlaku 15 menit): member melihat
+    dua sinyal berbeda untuk alert yang sama, dan crypto VIP tidak
+    masuk history sama sekali.
+
+    - entry = titik tengah entry_zone (zona utuh ikut di entry_zone).
+    - score = None: skema history lama skor /10 menolak skor /100;
+      skor VIP asli ada di vip_score + note, tidak dipalsukan /10.
+    - tier="vip" + market: website wajib menggerbang history/notif
+      payload ini hanya ke VIP aktif (bukan Pro).
+    - expires_at/valid_until = masa berlaku yang sama dengan teks
+      Telegram; website tidak boleh menampilkannya aktif melewati itu.
+    - source tetap "forex" (satu-satunya source berlevel yang diterima
+      API saat ini; pasar crypto dikenali website dari simbol USDT
+      dan field market) — ganti ke "crypto" hanya bersamaan dengan
+      dukungan source itu di API website."""
+    ez = sig["entry_zone"]
+    entry = sum(ez) / len(ez)
+    tps = list(sig["take_profits"]) + [None, None, None]
+    symbol = sig["pair"]
+    market = "crypto" if symbol.upper().endswith("USDT") else "forex"
+    return {
+        "source": "forex",
+        "market": market,
+        "tier": "vip",
+        "vip": True,
+        "sig_id": sig_id,
+        "symbol": symbol,
+        "direction": sig["direction"],
+        "score": None,
+        "vip_score": sig["score"],
+        "entry": entry,
+        "entry_zone": ez,
+        "tp": tps[0],
+        "tp2": tps[1],
+        "tp3": tps[2],
+        "sl": sig["stop_loss"],
+        "rr": f"1:{sig['risk_reward']}",
+        "expires_at": sig.get("valid_until"),
+        "valid_until": sig.get("valid_until"),
+        "valid_until_wib": sig.get("valid_until_wib"),
+        "expiry_minutes": sig.get("expiry_minutes"),
+        "note": (f"VIP SCALP skor {sig['score']}/100. Berlaku sampai "
+                 f"{sig.get('valid_until_wib')} "
+                 f"({sig.get('expiry_minutes')} menit); sesudah itu BASI, "
+                 "jangan dikejar. Skor bukan probabilitas menang, "
+                 "bukan jaminan profit."),
+    }
 
 
 def inline_buttons(sig_id: str) -> list:

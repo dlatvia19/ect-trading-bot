@@ -12,7 +12,9 @@ di website, Telegram hanya push alert ke member aktif yang berlangganan.
   WAIT atau berbalik arah (state dibersihkan sesudahnya); state basi
   >12 jam dibersihkan diam-diam tanpa alert.
 - Penerima: member aktif Pro/VIP dari members.json (sync 5 menit) yang
-  tidak opt-out, + owner. Non-member tidak dapat apa-apa.
+  tidak opt-out, + owner. Non-member tidak dapat apa-apa. KHUSUS VIP
+  SCALPING (forex + crypto, termasuk alert gugurnya): HANYA member VIP
+  aktif + owner — Pro tidak menerima level VIP.
 - Snapshot sniper XAU/USD di-push ke POST /api/sniper/latest (Bearer
   SYNC_TOKEN, dibaca dari .env.production.local seperti sync_members_vercel.sh)
   di tiap scan — best-effort, gagal kirim tidak pernah melempar exception.
@@ -184,10 +186,12 @@ def check_new_members(send_text, members):
         traceback.print_exc()
 
 
-def active_subscriber_ids(members):
-    """Chat ID member aktif Pro/VIP (tidak suspend, tidak expired) + owner,
-    dikurangi yang opt-out. Aturan kedaluwarsa sama seperti check_access
-    di poller."""
+def active_subscriber_ids(members, tiers=("pro", "vip")):
+    """Chat ID member aktif dengan tier di `tiers` (tidak suspend, tidak
+    expired) + owner, dikurangi yang opt-out. Aturan kedaluwarsa sama
+    seperti check_access di poller. Owner selalu termasuk (bypass),
+    kecuali opt-out sendiri."""
+    tiers = tuple(t.lower() for t in tiers)
     today = _today_wib()
     out = set()
     for m in members or []:
@@ -197,7 +201,7 @@ def active_subscriber_ids(members):
             exp = date.fromisoformat(str(m.get("expires_at"))[:10])
             if (exp - today).days < 0 or m.get("status") == "expired":
                 continue
-            if (m.get("tier") or "").lower() not in ("pro", "vip"):
+            if (m.get("tier") or "").lower() not in tiers:
                 continue
             tid = m.get("telegram_id")
             if tid:
@@ -206,6 +210,12 @@ def active_subscriber_ids(members):
             continue
     out.add(OWNER_CHAT_ID)
     return out - load_optout()
+
+
+def vip_subscriber_ids(members):
+    """Penerima VIP SCALPING: HANYA VIP aktif + owner. Pro (termasuk
+    trial Pro), expired, dan suspend tidak dapat level VIP."""
+    return active_subscriber_ids(members, tiers=("vip",))
 
 
 def _read_sync_token():
@@ -445,7 +455,12 @@ def _is_new(last, key, now_iso):
         return True
     try:
         last_t = datetime.fromisoformat(last.get("alerted_at", ""))
-        if (datetime.now(timezone.utc) - last_t) > timedelta(hours=REALERT_AFTER_HOURS):
+        if last_t.tzinfo is None:
+            last_t = last_t.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - last_t
+        # Timestamp masa depan/rusak tidak boleh mengunci dedup
+        # selamanya: anggap baru (state akan ditimpa setelah kirim).
+        if age < timedelta(minutes=-5) or age > timedelta(hours=REALERT_AFTER_HOURS):
             return True
     except Exception:
         return True
@@ -479,10 +494,16 @@ def _gugur_alert_text(sym, prev_verdict, prev_entry, price, flipped_to=None):
 
 
 def _alert_age_hours(last, now=None):
-    """Umur alert terakhir dalam jam; None bila tidak bisa dibaca."""
+    """Umur alert terakhir dalam jam; None bila tidak bisa dibaca.
+    Negatif besar = alerted_at dari masa depan (state rusak)."""
     try:
         last_t = datetime.fromisoformat(last.get("alerted_at", ""))
-        return ((now or datetime.now(timezone.utc)) - last_t).total_seconds() / 3600
+        if last_t.tzinfo is None:
+            last_t = last_t.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return (now - last_t).total_seconds() / 3600
     except Exception:
         return None
 
@@ -497,76 +518,109 @@ def forex_transition(last, verdict, now=None):
       -> bersihkan state diam-diam, tanpa alert.
     - "flip": arah berbalik LONG<->SHORT -> kirim alert gugur dulu,
       lalu alert sinyal baru seperti biasa.
+    - "flip_stale": berbalik arah tapi alert lama sudah basi/rusak
+      (umur >GUGUR_MAX_AGE_HOURS, masa depan, atau tak terbaca) ->
+      bersihkan state diam-diam, sinyal baru tetap dievaluasi.
     - "none": tidak ada pemberitahuan gugur (termasuk verdict sama,
       WAIT tanpa alert sebelumnya, atau verdict tidak dikenal).
     """
     if not last or last.get("verdict") not in ("LONG", "SHORT"):
         return "none"
+    age = _alert_age_hours(last, now)
+    # State rusak (timestamp masa depan / tak terbaca) tidak boleh
+    # memicu gugur dan tidak boleh mengunci state: bersihkan.
+    broken = age is None or age < -5 / 60
     if verdict == "WAIT":
-        age = _alert_age_hours(last, now)
-        if age is not None and age > GUGUR_MAX_AGE_HOURS:
+        if broken or age > GUGUR_MAX_AGE_HOURS:
             return "clear"
         return "gugur"
     if verdict in ("LONG", "SHORT") and verdict != last.get("verdict"):
+        if broken or age > GUGUR_MAX_AGE_HOURS:
+            return "flip_stale"
         return "flip"
     return "none"
 
 
 def _push_gugur_history(sym, prev_verdict, prev_entry, flipped_to=None):
-    """Sinyal gugur ikut ke website -> lonceng + bunyi HP member Pro/VIP.
-    Best-effort lewat push_alert_history (tidak pernah raise)."""
+    """Sinyal gugur VIP ikut ke website. tier="vip": website wajib
+    menggerbang history/notif ini hanya ke VIP aktif, sama seperti
+    alert aslinya. Best-effort (tidak pernah raise)."""
     status = (f"sekarang berbalik arah jadi {'BUY' if flipped_to == 'LONG' else 'SELL'}"
               if flipped_to else "sekarang WAIT / tidak valid lagi")
     push_alert_history({
         "source": "gugur",
+        "market": "crypto" if sym.upper().endswith("USDT") else "forex",
+        "tier": "vip",
+        "vip": True,
         "symbol": sym,
         "direction": "BUY" if prev_verdict == "LONG" else "SELL",
         "entry": prev_entry,
-        "note": f"Sinyal sebelumnya sudah gugur: {status}. Jangan dipakai entry lagi.",
+        "note": f"Sinyal VIP sebelumnya sudah gugur: {status}. Jangan dipakai entry lagi.",
     })
 
 
-def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count, news_blackout=False):
-    """Satu hasil scan forex: alert sinyal baru / gugur / flip.
+def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count,
+                          news_blackout=False, send_vip=None, vip_targets_count=None):
+    """Satu hasil scan forex: alert VIP SCALPING baru / gugur / flip.
 
-    Perilaku alert sinyal baru sama persis seperti sebelumnya (hanya bila
-    _is_new). Tambahannya: transisi ke WAIT atau berbalik arah dari alert
-    sebelumnya memicu satu alert gugur dan state dibersihkan/diupdate
-    supaya tidak berulang tiap scan. plan None (analisa gagal) tidak
-    pernah menyatakan sinyal gugur — data gagal bukan sinyal mati."""
+    send_vip = pengirim KHUSUS VIP aktif (send_all hanya fallback untuk
+    pemanggil lama/tes). Gugur dan sinyal baru sama-sama VIP-only.
+    Anti-spam flip: state lama DIBERSIHKAN begitu gugur terkirim,
+    SEBELUM menilai sinyal baru — dulu bila sinyal arah baru tidak
+    lolos >=85, state lama tertinggal dan alert gugur terkirim ulang
+    tiap scan 15 menit. plan None / data basi / blackout tidak pernah
+    menyatakan sinyal gugur — data gagal bukan sinyal mati."""
     if not plan:
         return
-    # Data basi / blackout berita bukan bukti setup gugur dan bukan
-    # sinyal baru: diam, state lama dibiarkan sampai data segar bicara.
     if (ta or {}).get("data_status") != "LIVE" or news_blackout:
         return
+    send_vip = send_vip or send_all
+    vip_count = targets_count if vip_targets_count is None else vip_targets_count
+    state.setdefault("forex", {})
     last = state["forex"].get(sym)
     transition = forex_transition(last, plan.verdict)
     price = (ta or {}).get("price")
     if transition == "gugur":
-        send_all(_gugur_alert_text(sym, last.get("verdict"),
+        # Bersihkan DULU: walau kirim/history gagal, tidak ada gugur kedua.
+        state["forex"].pop(sym, None)
+        send_vip(_gugur_alert_text(sym, last.get("verdict"),
                                    last.get("entry"), price))
         _push_gugur_history(sym, last.get("verdict"), last.get("entry"))
-        state["forex"].pop(sym, None)
         print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> WAIT "
-              f"-> {targets_count} chat", flush=True)
+              f"-> {vip_count} chat VIP", flush=True)
         return
     if transition == "clear":
         state["forex"].pop(sym, None)
-        print(f"[alerts] forex {sym} state basi {last.get('verdict')} "
+        print(f"[alerts] forex {sym} state basi/rusak {last.get('verdict')} "
               f"dibersihkan diam-diam (WAIT)", flush=True)
         return
     if plan.verdict not in ("LONG", "SHORT"):
         return
-    if transition == "flip":
-        send_all(_gugur_alert_text(sym, last.get("verdict"),
-                                   last.get("entry"), price,
-                                   flipped_to=plan.verdict))
-        _push_gugur_history(sym, last.get("verdict"), last.get("entry"), flipped_to=plan.verdict)
-        print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> "
-              f"flip {plan.verdict} -> {targets_count} chat", flush=True)
+    if transition in ("flip", "flip_stale"):
+        # State lama mati sekarang juga, apa pun hasil penilaian arah
+        # baru di bawah (lolos/tidak/exception): satu gugur, tidak spam.
+        state["forex"].pop(sym, None)
+        if transition == "flip":
+            send_vip(_gugur_alert_text(sym, last.get("verdict"),
+                                       last.get("entry"), price,
+                                       flipped_to=plan.verdict))
+            _push_gugur_history(sym, last.get("verdict"), last.get("entry"),
+                                flipped_to=plan.verdict)
+            print(f"[alerts] forex {sym} {last.get('verdict')} GUGUR -> "
+                  f"flip {plan.verdict} -> {vip_count} chat VIP", flush=True)
+        else:
+            print(f"[alerts] forex {sym} state basi/rusak {last.get('verdict')} "
+                  f"dibersihkan diam-diam (flip {plan.verdict})", flush=True)
+        last = None
     key = plan.verdict  # dedup verdict saja + cooldown 6 jam (_is_new)
     if not _is_new(last, key, now_iso):
+        return
+    if vip_count <= 0:
+        # Tidak ada penerima VIP: jangan nilai/jurnal SIGNAL yang tidak
+        # terkirim (akan mengotori signal_counts/korelasi) dan jangan
+        # tandai state seolah sudah ter-alert.
+        print(f"[alerts] forex {sym} {plan.verdict}: tidak ada subscriber VIP, "
+              "penilaian VIP dilewati", flush=True)
         return
     # Gerbang VIP SCALPING: hanya skor >=85 (A+) yang jadi alert entry.
     # Di bawah itu WATCHLIST/NO_TRADE dijurnal, tidak di-push ke member.
@@ -584,23 +638,88 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
               flush=True)
         return
     import scalping as _sc
+    sig = vip["signal_json"]
     dec = 2 if sym in ("USD/JPY", "XAU/USD") else 4
-    send_all(_sc.format_vip_text(vip["signal_json"], dec=dec),
+    send_vip(_sc.format_vip_text(sig, dec=dec),
              buttons=_sc.inline_buttons(vip["sig_id"]))
+    # Satu payload: history website + state dari signal_json yang sama
+    # dengan teks Telegram (level, skor, expiry identik).
+    payload = _sc.history_payload(sig, vip.get("sig_id"))
     state["forex"][sym] = {"key": key, "verdict": plan.verdict,
-                           "entry": plan.entry, "alerted_at": now_iso}
-    print(f"[alerts] forex {sym} {plan.verdict} @{plan.entry} -> {targets_count} chat", flush=True)
-    push_alert_history({
-        "source": "forex",
-        "symbol": sym,
-        "direction": "BUY" if plan.verdict == "LONG" else "SELL",
-        "score": ta.get("score"),
-        "entry": plan.entry,
-        "tp": plan.tp,
-        "sl": plan.sl,
-        "rr": f"1:{plan.rr}",
-        "note": "Dari candle tutup yang segar + gerbang kualitas. Skor bukan probabilitas menang, bukan jaminan profit. Berlaku maks 4 jam; jangan kejar harga.",
-    })
+                           "entry": payload["entry"], "alerted_at": now_iso,
+                           "sig_id": vip.get("sig_id"),
+                           "expires_at": payload["expires_at"]}
+    print(f"[alerts] forex {sym} VIP SCALP {sig['direction']} skor {sig['score']}/100 "
+          f"@{payload['entry']} -> {vip_count} chat VIP", flush=True)
+    push_alert_history(payload)
+
+
+def _process_crypto_result(state, sym, cx, now_iso, send_vip, vip_targets_count,
+                           news_blackout=False):
+    """Satu hasil scan crypto: VIP SCALPING baru / gugur / flip, pola
+    sama dengan forex. Dulu crypto tidak pernah masuk history website
+    dan flip/WAIT tidak pernah menggugurkan state (alert lama
+    menggantung, arah baru tanpa pemberitahuan gugur)."""
+    if not cx or cx.get("verdict") not in ("LONG", "SHORT", "WAIT"):
+        return
+    state.setdefault("crypto", {})
+    last = state["crypto"].get(sym)
+    transition = forex_transition(last, cx["verdict"])
+    price = cx.get("price")
+    if transition == "gugur":
+        state["crypto"].pop(sym, None)
+        send_vip(_gugur_alert_text(sym, last.get("verdict"),
+                                   last.get("entry"), price))
+        _push_gugur_history(sym, last.get("verdict"), last.get("entry"))
+        print(f"[alerts] crypto {sym} {last.get('verdict')} GUGUR -> WAIT "
+              f"-> {vip_targets_count} chat VIP", flush=True)
+        return
+    if transition == "clear":
+        state["crypto"].pop(sym, None)
+        print(f"[alerts] crypto {sym} state basi/rusak dibersihkan diam-diam",
+              flush=True)
+        return
+    if cx["verdict"] not in ("LONG", "SHORT"):
+        return
+    if transition in ("flip", "flip_stale"):
+        state["crypto"].pop(sym, None)
+        if transition == "flip":
+            send_vip(_gugur_alert_text(sym, last.get("verdict"),
+                                       last.get("entry"), price,
+                                       flipped_to=cx["verdict"]))
+            _push_gugur_history(sym, last.get("verdict"), last.get("entry"),
+                                flipped_to=cx["verdict"])
+            print(f"[alerts] crypto {sym} {last.get('verdict')} GUGUR -> "
+                  f"flip {cx['verdict']} -> {vip_targets_count} chat VIP",
+                  flush=True)
+        last = None
+    if vip_targets_count <= 0:
+        print(f"[alerts] crypto {sym} {cx['verdict']}: tidak ada subscriber "
+              "VIP, penilaian VIP dilewati", flush=True)
+        return
+    import scalping as _sc
+    import vip_signal
+    vip = vip_signal.assess_and_journal(
+        sym, 1 if cx["verdict"] == "LONG" else -1,
+        is_crypto=True, news_clear=not news_blackout)
+    if vip.get("classification") != "SIGNAL" or not vip.get("signal_json"):
+        print(f"[alerts] crypto {sym} skor scalping {vip.get('score')}/100 "
+              f"-> {vip.get('classification')}, tanpa alert entry", flush=True)
+        return
+    sig = vip["signal_json"]
+    key = f"{vip['direction']}|{vip['sig_id']}"
+    if not _is_new(last, key, now_iso):
+        return
+    send_vip(_sc.format_vip_text(sig, dec=2),
+             buttons=_sc.inline_buttons(vip["sig_id"]))
+    payload = _sc.history_payload(sig, vip.get("sig_id"))
+    state["crypto"][sym] = {
+        "key": key, "verdict": cx["verdict"],
+        "entry": payload["entry"], "alerted_at": now_iso,
+        "sig_id": vip.get("sig_id"), "expires_at": payload["expires_at"]}
+    print(f"[alerts] crypto {sym} VIP SCALP {vip['direction']} "
+          f"skor {vip['score']}/100 -> {vip_targets_count} chat VIP", flush=True)
+    push_alert_history(payload)
 
 
 def scan_and_alert(send_text, members):
@@ -631,6 +750,8 @@ def scan_and_alert(send_text, members):
     state = load_alert_state()
     now_iso = datetime.now(timezone.utc).isoformat()
     targets = sorted(active_subscriber_ids(members))
+    # VIP SCALPING hanya ke VIP aktif + owner; Pro tidak ikut.
+    vip_targets = sorted(vip_subscriber_ids(members))
     if not targets:
         print("[alerts] tidak ada subscriber aktif, scan dilewati", flush=True)
         # Status autopilot tetap di-push: kartu /kantor-ai butuh datanya
@@ -640,6 +761,13 @@ def scan_and_alert(send_text, members):
 
     def _send_all(text, buttons=None):
         for chat_id in targets:
+            try:
+                send_text(chat_id, text, buttons=buttons)
+            except Exception:
+                traceback.print_exc()
+
+    def _send_vip(text, buttons=None):
+        for chat_id in vip_targets:
             try:
                 send_text(chat_id, text, buttons=buttons)
             except Exception:
@@ -668,39 +796,26 @@ def scan_and_alert(send_text, members):
     for sym, ta, plan in fx_results:
         _process_forex_result(state, sym, ta, plan, now_iso,
                               _send_all, len(targets),
-                              news_blackout=news_blackout)
+                              news_blackout=news_blackout,
+                              send_vip=_send_vip,
+                              vip_targets_count=len(vip_targets))
 
     # --- Crypto VIP SCALPING (BTC/ETH; korelasi grup dicek di mesin) ---
-    try:
-        import scalping as _sc
-        import vip_signal
-        from ta import analyse as _cx_analyse
-        for sym in ("BTC/USDT", "ETH/USDT"):
-            try:
-                cx = _cx_analyse(sym, "15m")
-                if cx["verdict"] not in ("LONG", "SHORT"):
-                    continue
-                vip = vip_signal.assess_and_journal(
-                    sym, 1 if cx["verdict"] == "LONG" else -1,
-                    is_crypto=True, news_clear=not news_blackout)
-                if vip.get("classification") != "SIGNAL" or not vip.get("signal_json"):
-                    print(f"[alerts] crypto {sym} skor scalping {vip.get('score')}/100 "
-                          f"-> {vip.get('classification')}, tanpa alert entry", flush=True)
-                    continue
-                key = f"{vip['direction']}|{vip['sig_id']}"
-                if not _is_new(state.get("crypto", {}).get(sym), key, now_iso):
-                    continue
-                _send_all(_sc.format_vip_text(vip["signal_json"], dec=2),
-                          buttons=_sc.inline_buttons(vip["sig_id"]))
-                state.setdefault("crypto", {})[sym] = {
-                    "key": key, "verdict": cx["verdict"],
-                    "entry": vip["price"], "alerted_at": now_iso}
-                print(f"[alerts] crypto {sym} VIP SCALP {vip['direction']} "
-                      f"skor {vip['score']}/100 -> {len(targets)} chat", flush=True)
-            except Exception:
-                traceback.print_exc()
-    except Exception:
-        traceback.print_exc()
+    # WAIT ikut diproses supaya sinyal crypto lama bisa gugur sekali
+    # dan state-nya bersih (bukan hanya LONG/SHORT yang dinilai).
+    if not news_blackout:
+        try:
+            from ta import analyse as _cx_analyse
+            for sym in ("BTC/USDT", "ETH/USDT"):
+                try:
+                    cx = _cx_analyse(sym, "15m")
+                    _process_crypto_result(state, sym, cx, now_iso, _send_vip,
+                                           len(vip_targets),
+                                           news_blackout=news_blackout)
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
 
     # --- Sniper (XAU/USD + EUR/USD) ---
     for sym in SNIPER_ALERT_SYMBOLS:

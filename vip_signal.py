@@ -123,7 +123,8 @@ def _assess(symbol: str, direction: int, df_m5, df_m15, df_h1, df_h4,
         blocks.append(ks["reason"])
     stale = sc.candle_stale(df_m5, now)
     if stale["stale"]:
-        blocks.append(f"Data basi: candle M5 terakhir umur {stale['age_minutes']} menit — NO TRADE")
+        blocks.append(f"Data basi/tidak valid ({stale.get('reason') or 'stale'}): "
+                      f"candle M5 terakhir umur {stale['age_minutes']} menit — NO TRADE")
     records = sc.journal_read()
     cb = sc.circuit_breaker(records, now)
     if cb["blocked"]:
@@ -134,7 +135,7 @@ def _assess(symbol: str, direction: int, df_m5, df_m15, df_h1, df_h4,
     if counts["active"] >= 2:
         blocks.append("Sudah 2 signal aktif bersamaan")
     direction_str = "BUY" if direction > 0 else "SELL"
-    if sc.correlation_conflict(symbol, direction_str, records):
+    if sc.correlation_conflict(symbol, direction_str, records, now):
         blocks.append("Korelasi berlebih: signal aktif searah di grup yang sama")
 
     classification = sc.classify(score, "scalping")
