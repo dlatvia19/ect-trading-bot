@@ -16,10 +16,10 @@
 # watchdog spawned a second poller and both got HTTP 409 from Telegram.)
 if ! pgrep -f "[p]oll_bot\.py$" > /dev/null 2>&1; then
   cd ~/workspace/custom-connectors/custom.telegram/bin || exit 1
-  setsid nohup ~/workspace/trading-bot/.venv/bin/python poll_bot.py >> poll_bot.log 2>&1 < /dev/null &
+  setsid nohup env BIG_MONEY_TELEGRAM=1 ~/workspace/trading-bot/.venv/bin/python poll_bot.py >> poll_bot.log 2>&1 < /dev/null &
   sleep 5
   # Retry once if the first launch did not survive (seen after VM restarts)
   if ! pgrep -f "[p]oll_bot\.py$" > /dev/null 2>&1; then
-    setsid nohup ~/workspace/trading-bot/.venv/bin/python poll_bot.py >> poll_bot.log 2>&1 < /dev/null &
+    setsid nohup env BIG_MONEY_TELEGRAM=1 ~/workspace/trading-bot/.venv/bin/python poll_bot.py >> poll_bot.log 2>&1 < /dev/null &
   fi
 fi
