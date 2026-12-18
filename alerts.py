@@ -882,6 +882,14 @@ def scan_and_alert(send_text, members):
         shock_alert.check_and_alert(_send_all, push_alert_history)
     except Exception:
         traceback.print_exc()
+    # --- Big Money (zona buyer/seller, LP sweep, verdict) ---
+    # Trigger dari website, sama dengan lonceng. MATI secara default:
+    # hanya jalan bila env BIG_MONEY_TELEGRAM=1 di proses poller.
+    try:
+        import big_money_alert
+        big_money_alert.check_and_alert(_send_all)
+    except Exception:
+        traceback.print_exc()
     # Status autopilot paper untuk kartu /kantor-ai (best-effort).
     push_autopilot_status()
 
