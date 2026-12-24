@@ -169,7 +169,13 @@ class CryptoVipTest(unittest.TestCase):
         p.start(); self.addCleanup(p.stop)
 
     def _run(self, state, verdict, fake=_fake_vip):
-        with mock.patch.object(vip_signal, "assess_and_journal", fake):
+        # Gerbang anti-sweep website: ENTRY KUAT kanonis searah.
+        decision = {"notifyEntry": True, "direction": "BUY",
+                    "status": "BUY_KUAT", "score": 90, "entry": 3800,
+                    "sl": 3790, "tp1": 3810, "tp2": 3815, "rr": 1.5}
+        with mock.patch.object(vip_signal, "assess_and_journal", fake), \
+                mock.patch.object(alerts, "fetch_crypto_decision",
+                                  return_value=decision):
             alerts._process_crypto_result(
                 state, "BTC/USDT", {"verdict": verdict, "price": 3800},
                 self.now_iso,

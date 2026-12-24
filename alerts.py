@@ -278,12 +278,23 @@ def push_sniper_snapshot(panel):
 def fetch_forex_decision(sym):
     """Keputusan Signal Forex website (satu sumber Orderflow+Data CME).
     Fail-closed: gagal baca = None, alert entry forex TIDAK dikirim."""
+    return _fetch_signal_decision(sym, "/api/signal-forex")
+
+
+def fetch_crypto_decision(sym):
+    """Keputusan Signal Crypto website (satu sumber Orderflow asli +
+    anti-sweep). Fail-closed: gagal baca = None, alert entry crypto
+    TIDAK dikirim."""
+    return _fetch_signal_decision(sym, "/api/signal-crypto")
+
+
+def _fetch_signal_decision(sym, path):
     try:
         token = _read_sync_token()
         if not token:
             return None
         req = urllib.request.Request(
-            f"{SITE_URL}/api/signal-forex",
+            f"{SITE_URL}{path}",
             headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(req, timeout=30) as r:
             data = json.loads(r.read().decode())
@@ -291,7 +302,7 @@ def fetch_forex_decision(sym):
             if row.get("pair") == sym:
                 return row
     except Exception as e:  # noqa: BLE001
-        print(f"[alerts] validasi Signal Forex {sym} gagal: {e}", flush=True)
+        print(f"[alerts] validasi keputusan signal {sym} gagal: {e}", flush=True)
     return None
 
 
@@ -818,6 +829,27 @@ def _process_crypto_result(state, sym, cx, now_iso, send_vip, vip_targets_count,
               f"-> {vip.get('classification')}, tanpa alert entry", flush=True)
         return
     sig = vip["signal_json"]
+    # Gerbang satu sumber crypto: skor scalping >=85 saja tidak cukup;
+    # wajib ENTRY KUAT anti-sweep website (sweep+reclaim+displacement
+    # + delta/CVD/orderbook asli searah). Belum sweep = alert bertahap
+    # SAPU LIQUIDITY DULU, bukan alert entry. Fail-closed.
+    decision = fetch_crypto_decision(sym)
+    sig_entry = (sig.get("entry_zone") or [None, None])
+    sig_mid = (sum(sig_entry) / 2) if all(v is not None for v in sig_entry) else None
+    if not forex_decision_allows(decision, vip["direction"], sig_mid):
+        _maybe_send_anti_sweep_stage(state, sym, decision, now_iso, send_vip)
+        print(f"[alerts] crypto {sym} {vip['direction']} ditahan: keputusan "
+              f"website {decision.get('status') if decision else 'tidak terbaca'} "
+              f"skor {decision.get('score') if decision else '-'} — "
+              "bukan ENTRY KUAT anti-sweep", flush=True)
+        return
+    # Angka Telegram/history = keputusan kanonis persis.
+    entry = decision["entry"]
+    sig = {**sig, "entry_zone": [entry, entry],
+           "stop_loss": decision["sl"],
+           "take_profits": [t for t in (decision.get("tp1"), decision.get("tp2")) if t],
+           "risk_reward": decision.get("rr") or sig.get("risk_reward"),
+           "score": max(sig["score"], decision.get("score") or 0)}
     key = f"{vip['direction']}|{vip['sig_id']}"
     if not _is_new(last, key, now_iso):
         return
