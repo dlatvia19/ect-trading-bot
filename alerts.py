@@ -309,6 +309,56 @@ def forex_decision_allows(decision, direction, entry=None):
     return True
 
 
+
+def anti_sweep_stage_text(sym, decision):
+    """Alert bertahap anti-sweep Telegram: tunggu/tersapu/batal BUKAN
+    perintah entry dan tanpa Entry/SL/TP. Hanya notifyEntry (ENTRY
+    KUAT) yang boleh jadi alert entry, lewat jalur signal biasa."""
+    if not decision:
+        return None
+    status = decision.get("status")
+    anti = decision.get("antiSweep") or {}
+    liq = anti.get("liquidityPrice")
+    kind = anti.get("liquidityKind") or "area likuiditas"
+    direction = decision.get("direction") or ""
+    if status == "TUNGGU_SWEEP":
+        return (f"TUNGGU SAPUAN LIQUIDITY — {sym} {direction}\n"
+                f"SAPU LIQUIDITY DULU di {kind} {liq}. Belum entry; "
+                "jangan limit dengan SL di titik likuiditas ramai.")
+    if status == "SWEEP_SELESAI_TUNGGU_KONFIRMASI":
+        return (f"LIQUIDITY TERSAPU - TUNGGU KONFIRMASI — {sym} {direction}\n"
+                "Liquidity tersapu dan reclaim, displacement/MSS belum "
+                "cukup. Belum entry.")
+    if status == "BATAL":
+        return (f"BATAL — {sym} setup anti-sweep gugur\n"
+                "Candle tutup menembus invalidasi sesudah sweep. "
+                "Jangan averaging/martingale, jangan kejar harga.")
+    return None
+
+
+def _maybe_send_anti_sweep_stage(state, sym, decision, now_iso, send_vip):
+    text = anti_sweep_stage_text(sym, decision)
+    if not text:
+        return False
+    anti = decision.get("antiSweep") or {}
+    key = (f"{sym}:{decision.get('direction')}:{decision.get('zonePrice')}:"
+           f"{decision.get('status')}")
+    stages = state.setdefault("antiSweepStages", {})
+    last = stages.get(key)
+    # Dedup pair+arah+zona+status, cooldown 6 jam.
+    try:
+        from datetime import datetime, timezone
+        now = datetime.fromisoformat(str(now_iso).replace("Z", "+00:00"))
+        if last:
+            prev = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+            if (now - prev).total_seconds() < 6 * 3600:
+                return False
+    except Exception:
+        pass
+    stages[key] = now_iso
+    send_vip(text)
+    return True
+
 def push_alert_history(payload):
     """Kirim satu alert yang baru terkirim ke POST /api/alerts (riwayat
     website, cap 100 FIFO). Best-effort: return True bila 200, False bila
@@ -692,6 +742,7 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
     sig_mid = (sum(sig_entry) / 2) if all(v is not None for v in sig_entry) else None
     if not forex_decision_allows(decision, sig_direction := (
             "BUY" if plan.verdict == "LONG" else "SELL"), sig_mid):
+        _maybe_send_anti_sweep_stage(state, sym, decision, now_iso, send_vip)
         print(f"[alerts] forex {sym} {sig_direction} ditahan: keputusan "
               f"website {decision.get('status') if decision else 'tidak terbaca'} "
               f"skor {decision.get('score') if decision else '-'} — "
