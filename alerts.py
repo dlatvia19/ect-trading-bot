@@ -281,6 +281,73 @@ def fetch_forex_decision(sym):
     return _fetch_signal_decision(sym, "/api/signal-forex")
 
 
+def fetch_saham_decisions():
+    """Semua keputusan Signal Saham website (anti-sweep kanonis).
+    Fail-closed: gagal baca = [], alert entry saham TIDAK dikirim."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            return []
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/signal-saham",
+            headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read().decode())
+        return data.get("rows") or []
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] validasi keputusan saham gagal: {e}", flush=True)
+    return []
+
+
+def saham_entry_text(d):
+    """Teks ENTRY KUAT saham; None bila bukan notifyEntry (fail-closed:
+    hanya ENTRY KUAT >=85 semua SOP yang boleh jadi alert entry)."""
+    if not d or not d.get("notifyEntry") or d.get("status") != "ENTRY_KUAT":
+        return None
+    if (d.get("score") or 0) < 85 or d.get("direction") != "BUY":
+        return None
+    rp = lambda v: "—" if v is None else f"Rp{round(v):,}".replace(",", ".")
+    return (f"ENTRY KUAT BUY — {d.get('symbol')} skor {d.get('score')}/100\n"
+            f"Sweep support + reclaim + displacement + semua SOP lolos. "
+            f"Zona limit {rp(d.get('entryLow'))}–{rp(d.get('entryHigh'))}, "
+            f"SL {rp(d.get('sl'))} di luar wick sweep + buffer, "
+            f"TP1 {rp(d.get('tp1'))} partial 50% lalu BE, TP2 {rp(d.get('tp2'))}, "
+            f"RR 1:{d.get('rr')}. Risiko 1 lot (100 saham) {rp(d.get('riskPerLotRp'))} "
+            "sebelum fee/gap. Data tertunda ±10 menit — cek harga broker, "
+            "jangan kejar bila sudah lari. Risiko tetap ada.")
+
+
+def process_saham_decisions(state, decisions, now_iso, send_all):
+    """Alert bertahap + ENTRY KUAT saham, dedup per dedupKey/zona dan
+    satu alert entry per sektor per hari (satu risiko IHSG/sektor)."""
+    sent = 0
+    seen_sector_day = set()
+    for d in decisions or []:
+        sym = d.get("symbol") or d.get("pair")
+        if not sym:
+            continue
+        text = saham_entry_text(d)
+        if text:
+            key = d.get("dedupKey") or f"saham:{sym}"
+            sector_day = f"{d.get('sector')}:{str(now_iso)[:10]}"
+            entries = state.setdefault("sahamEntries", {})
+            if key in entries or sector_day in seen_sector_day \
+                    or sector_day in entries:
+                entries.setdefault(key, now_iso)
+                continue
+            seen_sector_day.add(sector_day)
+            entries[key] = now_iso
+            entries[sector_day] = now_iso
+            send_all(text)
+            sent += 1
+            continue
+        # Bertahap bukan entry: pakai teks anti-sweep bersama.
+        stage = anti_sweep_stage_text(sym, d)
+        if stage:
+            _maybe_send_anti_sweep_stage(state, sym, d, now_iso, send_all)
+    return sent
+
+
 def fetch_crypto_decision(sym):
     """Keputusan Signal Crypto website (satu sumber Orderflow asli +
     anti-sweep). Fail-closed: gagal baca = None, alert entry crypto
@@ -299,7 +366,7 @@ def _fetch_signal_decision(sym, path):
         with urllib.request.urlopen(req, timeout=30) as r:
             data = json.loads(r.read().decode())
         for row in data.get("rows") or []:
-            if row.get("pair") == sym:
+            if row.get("pair") == sym or row.get("symbol") == sym:
                 return row
     except Exception as e:  # noqa: BLE001
         print(f"[alerts] validasi keputusan signal {sym} gagal: {e}", flush=True)
@@ -1013,6 +1080,13 @@ def scan_and_alert(send_text, members):
             "rr": "1:1",
             "note": "Sinyal dari bar tutup yang segar. Berlaku maks 4 jam sejak flip; bukan jaminan profit. Jangan kejar harga.",
         })
+
+    # --- Saham IDX anti-sweep (keputusan website, fail-closed) ---
+    try:
+        process_saham_decisions(state, fetch_saham_decisions(),
+                                now_iso, _send_all)
+    except Exception:
+        traceback.print_exc()
 
     save_alert_state(state)
     # --- Fundamental (Actual vs Forecast, FRED + ForexFactory) ---
