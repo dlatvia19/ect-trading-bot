@@ -69,11 +69,17 @@ class ForexVipPayloadTest(unittest.TestCase):
         self.now_iso = datetime.now(timezone.utc).isoformat()
         for target, repl in (
                 ("push_alert_history",
-                 lambda p: self.history.append(p) or True),):
+                 lambda p: self.history.append(p) or True),
+                ("fetch_forex_decision",
+                 lambda sym: {"notifyEntry": True,
+                              "direction": getattr(self, "_dec_dir", "BUY"),
+                              "entry": 3800, "status": "BUY_KUAT",
+                              "score": 90})):
             p = mock.patch.object(alerts, target, repl)
             p.start(); self.addCleanup(p.stop)
 
     def _run(self, state, verdict, fake=_fake_vip, vip_count=1):
+        self._dec_dir = "SELL" if verdict == "SHORT" else "BUY"
         plan = SimpleNamespace(verdict=verdict, entry=9999.0, tp=1.0, sl=2.0,
                                tp_dist=1, sl_dist=1, rr=1.5, reasons=[])
         ta = {"score": 9, "price": 3800, "data_status": "LIVE"}

@@ -275,6 +275,40 @@ def push_sniper_snapshot(panel):
         return False
 
 
+def fetch_forex_decision(sym):
+    """Keputusan Signal Forex website (satu sumber Orderflow+Data CME).
+    Fail-closed: gagal baca = None, alert entry forex TIDAK dikirim."""
+    try:
+        token = _read_sync_token()
+        if not token:
+            return None
+        req = urllib.request.Request(
+            f"{SITE_URL}/api/signal-forex",
+            headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read().decode())
+        for row in data.get("rows") or []:
+            if row.get("pair") == sym:
+                return row
+    except Exception as e:  # noqa: BLE001
+        print(f"[alerts] validasi Signal Forex {sym} gagal: {e}", flush=True)
+    return None
+
+
+def forex_decision_allows(decision, direction, entry=None):
+    """Hanya BUY/SELL KUAT website yang boleh jadi alert entry Telegram.
+    Lemah/WAIT/zona tersentuh/harga lewat area = tahan."""
+    if not decision or not decision.get("notifyEntry"):
+        return False
+    if decision.get("direction") != direction:
+        return False
+    if entry is not None and decision.get("entry") is not None:
+        tol = max(abs(decision["entry"]) * 0.003, 1e-9)
+        if abs(entry - decision["entry"]) > tol:
+            return False
+    return True
+
+
 def push_alert_history(payload):
     """Kirim satu alert yang baru terkirim ke POST /api/alerts (riwayat
     website, cap 100 FIFO). Best-effort: return True bila 200, False bila
@@ -596,6 +630,20 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
         return
     if plan.verdict not in ("LONG", "SHORT"):
         return
+    # Signal yang sudah ter-alert tapi keputusan website tidak lagi KUAT
+    # (verdict berbalik, zona tersentuh/terlewat, data basi) = gugur sekali.
+    if last and transition == "none":
+        decision = fetch_forex_decision(sym)
+        if decision is not None and not forex_decision_allows(
+                decision, "BUY" if plan.verdict == "LONG" else "SELL"):
+            state["forex"].pop(sym, None)
+            send_vip(_gugur_alert_text(sym, last.get("verdict"),
+                                       last.get("entry"), price))
+            _push_gugur_history(sym, last.get("verdict"), last.get("entry"))
+            print(f"[alerts] forex {sym} GUGUR -> keputusan website "
+                  f"{decision.get('status')} skor {decision.get('score')}",
+                  flush=True)
+            return
     if transition in ("flip", "flip_stale"):
         # State lama mati sekarang juga, apa pun hasil penilaian arah
         # baru di bawah (lolos/tidak/exception): satu gugur, tidak spam.
@@ -636,6 +684,18 @@ def _process_forex_result(state, sym, ta, plan, now_iso, send_all, targets_count
         print(f"[alerts] forex {sym} {plan.verdict} skor scalping "
               f"{vip.get('score')}/100 -> {vip.get('classification')}, tanpa alert entry",
               flush=True)
+        return
+    # Gerbang satu sumber: skor scalping >=85 saja tidak cukup; wajib
+    # BUY/SELL KUAT Orderflow+Data CME website di zona yang sama.
+    decision = fetch_forex_decision(sym)
+    sig_entry = (vip["signal_json"].get("entry_zone") or [None, None])
+    sig_mid = (sum(sig_entry) / 2) if all(v is not None for v in sig_entry) else None
+    if not forex_decision_allows(decision, sig_direction := (
+            "BUY" if plan.verdict == "LONG" else "SELL"), sig_mid):
+        print(f"[alerts] forex {sym} {sig_direction} ditahan: keputusan "
+              f"website {decision.get('status') if decision else 'tidak terbaca'} "
+              f"skor {decision.get('score') if decision else '-'} — "
+              "bukan signal kuat Orderflow/Data CME", flush=True)
         return
     import scalping as _sc
     sig = vip["signal_json"]
@@ -843,6 +903,15 @@ def scan_and_alert(send_text, members):
             continue
         key = f"{sig['direction']}|{sig.get('time_utc')}"  # dedup per setup
         if not _is_new(state["sniper"].get(sym), key, now_iso):
+            continue
+        # Persiapan Entry forex juga wajib KUAT menurut Orderflow+Data
+        # CME website; flip teknikal saja tidak cukup untuk alert entry.
+        decision = fetch_forex_decision(sym)
+        if not forex_decision_allows(decision, sig["direction"], sig["entry"]):
+            print(f"[alerts] sniper {sym} {sig['direction']} ditahan: "
+                  f"keputusan website "
+                  f"{decision.get('status') if decision else 'tidak terbaca'}",
+                  flush=True)
             continue
         _send_all(_sniper_alert_text(panel))
         state["sniper"][sym] = {"key": key, "direction": sig["direction"],

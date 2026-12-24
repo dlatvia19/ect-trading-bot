@@ -54,8 +54,17 @@ class GugurTest(unittest.TestCase):
         vp = mock.patch.object(vip_signal, "assess_and_journal", _fake_vip)
         vp.start()
         self.addCleanup(vp.stop)
+        # Keputusan website KUAT searah verdict scan (gerbang satu sumber).
+        self._dec_dir = "BUY"
+        dp = mock.patch.object(
+            alerts, "fetch_forex_decision",
+            lambda sym: {"notifyEntry": True, "direction": self._dec_dir,
+                         "entry": 3800, "status": "BUY_KUAT", "score": 90})
+        dp.start()
+        self.addCleanup(dp.stop)
 
     def _run(self, state, sym, verdict, entry=3833.6, price=3794.4):
+        self._dec_dir = "SELL" if verdict == "SHORT" else "BUY"
         ta = {"score": 1, "price": price, "data_status": "LIVE", "candle_close": self.now_iso}
         alerts._process_forex_result(state, sym, ta, _plan(verdict, entry),
                                      self.now_iso, lambda t, buttons=None: self.sent.append(t), 1)
